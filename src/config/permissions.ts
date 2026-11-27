@@ -51,18 +51,20 @@ export const APP_MODULES: ModuleConfig[] = [
     icon: "CalendarDays",
     submenus: [
       { id: "dashboard", name: "Leave Dashboard" },
-      { id: "applications", name: "Leave Applications" },
+      { id: "register", name: "Register Leave" },
+      { id: "history", name: "Leave History" },
       { id: "balances", name: "Leave Balances" },
+      { id: "carry_over", name: "Carry-Over Management" },
+      { id: "adjustments", name: "Leave Adjustments" },
+      { id: "reconciliation", name: "Leave Reconciliation" },
+      { id: "import", name: "Leave Data Import" },
       { id: "calendar", name: "Leave Calendar" },
       { id: "config", name: "Leave Configuration" },
       { id: "reports", name: "Leave Reports" }
     ],
     essSubmenus: [
-      { id: "apply", name: "Apply for Leave" },
-      { id: "history", name: "My Leave History" },
       { id: "balances", name: "My Leave Balance" },
-      { id: "requests", name: "My Leave Requests" },
-      { id: "status", name: "Leave Approval Status" }
+      { id: "history", name: "My Leave History" }
     ]
   },
   {
@@ -81,6 +83,7 @@ export const APP_MODULES: ModuleConfig[] = [
   {
     id: "medical",
     name: "Benefits & Medical",
+    essName: "Benefits & Medical",
     icon: "HeartPulse",
     submenus: [
       { id: "dashboard", name: "Medical Dashboard" },
@@ -88,6 +91,13 @@ export const APP_MODULES: ModuleConfig[] = [
       { id: "family", name: "Family Members" },
       { id: "policy", name: "Policy Settings" },
       { id: "reports", name: "Medical Reports" }
+    ],
+    essSubmenus: [
+      { id: "dashboard", name: "Medical Summary" },
+      { id: "claims", name: "My Expense Claims" },
+      { id: "family", name: "My Family Members" },
+      { id: "insurance_welfare", name: "Insurance & Welfare Benefits" },
+      { id: "reimbursement_request", name: "Medical Reimbursement Request" }
     ]
   },
   {
@@ -99,6 +109,7 @@ export const APP_MODULES: ModuleConfig[] = [
       { id: "dashboard", name: "Payroll Dashboard" },
       { id: "config", name: "Statutory Rules" },
       { id: "salary_setup", name: "Salary Setup" },
+      { id: "salary_adjustments", name: "Salary Adjustments" },
       { id: "processing", name: "Payroll Processing" },
       { id: "approval", name: "Payroll Approval" },
       { id: "payslips", name: "Payslip Management" },
@@ -108,7 +119,7 @@ export const APP_MODULES: ModuleConfig[] = [
       { id: "history", name: "Payroll History" }
     ],
     essSubmenus: [
-      { id: "payslips", name: "My Payslips" },
+      { id: "payslips", name: "Payslip" },
       { id: "salary_history", name: "Salary History" },
       { id: "tax_deductions", name: "Tax and Deductions" },
       { id: "download_payslip", name: "Download Payslip" }
@@ -123,8 +134,29 @@ export const APP_MODULES: ModuleConfig[] = [
     essSubmenus: [
       { id: "employment_contract", name: "Employment Contract" },
       { id: "appointment_letter", name: "Appointment Letter" },
-      { id: "promotion_transfer", name: "Promotion and Transfer Letters" },
-      { id: "other_hr", name: "Other Personal HR Documents" }
+      { id: "promotion_letter", name: "Promotion Letter" },
+      { id: "transfer_letter", name: "Transfer Letter" },
+      { id: "salary_adjustment_letter", name: "Salary Adjustment Letter" },
+      { id: "confirmation_letter", name: "Confirmation Letter" },
+      { id: "other_hr", name: "Other Personal HR Document" }
+    ]
+  },
+  {
+    id: "training",
+    name: "Training & Performance",
+    essName: "Training & Performance",
+    icon: "Award",
+    submenus: [
+      { id: "records", name: "Training Records" },
+      { id: "evaluations", name: "Performance Evaluations" },
+      { id: "requests", name: "Training Requests" }
+    ],
+    essSubmenus: [
+      { id: "training_history", name: "Training History" },
+      { id: "certificates", name: "Training Certificates" },
+      { id: "evaluations", name: "Performance Evaluations" },
+      { id: "development_plans", name: "Development Plans" },
+      { id: "training_requests", name: "Training Requests" }
     ]
   },
   {
@@ -201,6 +233,7 @@ export const APP_MODULES: ModuleConfig[] = [
   {
     id: "help",
     name: "Help Center",
+    essName: "Help Center",
     icon: "Info",
     submenus: []
   }
@@ -212,10 +245,13 @@ export const EMPLOYEE_ESS_MODULE_ORDER = [
   "attendance",
   "leaves",
   "payroll",
+  "medical",
   "documents",
+  "training",
   "requests",
   "notifications",
-  "account"
+  "account",
+  "help"
 ];
 
 export const EMPLOYEE_BLOCKED_ADMIN_MODULES = new Set([
@@ -247,5 +283,7 @@ export const DEFAULT_ACTIONS = {
   edit: false,
   delete: false,
   approve: false,
-  export: false
+  export: false,
+  print: false,
+  manage: false
 };

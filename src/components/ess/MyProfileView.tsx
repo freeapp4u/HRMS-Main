@@ -6,6 +6,7 @@ import {
   DriveAssociation,
   HRRequest,
   ModulePermission,
+  EmergencyContact,
 } from "../../types";
 import {
   User as UserIcon,
@@ -16,11 +17,15 @@ import {
   Send,
   Lock,
   ExternalLink,
-  CheckCircle2,
   AlertCircle,
+  GraduationCap,
+  History,
+  Save,
+  Plus,
+  Trash2,
 } from "lucide-react";
 import { resolveOwnEmployeeRecord, UNAUTHORIZED_EMPLOYEE_RECORD_MSG } from "../../utils/rbacUtils";
-import { validateHRRequestForm, focusFirstInvalidField } from "../../utils/validation";
+import { validateHRRequestForm, validateEmergencyContactForm, focusFirstInvalidField } from "../../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "../ui/FormFeedback";
 import { useToast } from "../ui/ToastProvider";
 
@@ -33,7 +38,12 @@ interface MyProfileViewProps {
   permissions?: ModulePermission;
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
+  cloudHydrating?: boolean;
   onSubmitHRRequest: (req: HRRequest) => Promise<boolean> | boolean;
+  onSaveSelfServiceContact?: (
+    empId: string,
+    patch: { altPhoneNumber?: string; emergencyContacts?: EmergencyContact[] }
+  ) => Promise<boolean> | boolean;
   onNavigate?: (tabId: string) => void;
   onSubTabChange?: (subTab: string) => void;
 }
@@ -56,7 +66,9 @@ export default function MyProfileView({
   permissions,
   initialSubTab,
   requestedEmployeeId,
+  cloudHydrating = false,
   onSubmitHRRequest,
+  onSaveSelfServiceContact,
   onNavigate,
   onSubTabChange,
 }: MyProfileViewProps) {
@@ -99,16 +111,29 @@ export default function MyProfileView({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
 
+  // Bounded self-edit states (Alternative Phone & Emergency Contacts ONLY)
+  const [selfAltPhone, setSelfAltPhone] = useState(myEmployee?.altPhoneNumber || "");
+  const [selfEmergencyContacts, setSelfEmergencyContacts] = useState<EmergencyContact[]>(
+    myEmployee?.emergencyContacts || []
+  );
+  const [savingSelfContact, setSavingSelfContact] = useState(false);
+
   useEffect(() => {
     if (myEmployee) {
       setPhoneNumber(myEmployee.phoneNumber || "");
       setAltPhoneNumber(myEmployee.altPhoneNumber || "");
       setAddress(myEmployee.address || "");
+      setSelfAltPhone(myEmployee.altPhoneNumber || "");
+      setSelfEmergencyContacts(myEmployee.emergencyContacts ? [...myEmployee.emergencyContacts] : []);
     }
-  }, [myEmployee?.employeeId]);
+  }, [myEmployee?.employeeId, myEmployee?.altPhoneNumber, myEmployee?.emergencyContacts]);
 
   const myDepartment = departments.find((d) => d.id === myEmployee?.departmentId);
   const parentDept = departments.find((d) => d.id === myDepartment?.parentDepartmentId);
+  const deptHeadEmp = myDepartment?.headEmployeeId
+    ? employees.find((e) => e.employeeId === myDepartment.headEmployeeId)
+    : undefined;
+  const reportingManagerName = myEmployee?.reportingManager || deptHeadEmp?.fullName || "HR Administration";
   const myDocs = driveAssociations.filter(
     (d) => myEmployee && d.targetType === "Employee" && d.targetId === myEmployee.employeeId
   );
@@ -196,14 +221,57 @@ export default function MyProfileView({
     }
   };
 
+  const handleSaveSelfServiceContacts = async () => {
+    if (!myEmployee || !onSaveSelfServiceContact || savingSelfContact) return;
+    const cleanedContacts = selfEmergencyContacts.filter(
+      (ec) => ec.fullName.trim() || ec.relationship.trim() || ec.phoneNumber.trim()
+    );
+    for (let i = 0; i < cleanedContacts.length; i++) {
+      const check = validateEmergencyContactForm(cleanedContacts[i]);
+      if (!check.valid) {
+        showError(check.summaryMessage || `Emergency contact #${i + 1} is incomplete.`);
+        return;
+      }
+    }
+    setSavingSelfContact(true);
+    try {
+      const ok = await onSaveSelfServiceContact(myEmployee.employeeId, {
+        altPhoneNumber: selfAltPhone.trim(),
+        emergencyContacts: cleanedContacts,
+      });
+      if (ok) {
+        showSuccess("Emergency contacts and alternative phone updated.");
+      } else {
+        showError("Unable to save contact update. Please try again.");
+      }
+    } finally {
+      setSavingSelfContact(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {cloudHydrating && (
+        <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl px-4 py-2 text-xs font-semibold">
+          Refreshing employee profile from cloud...
+        </div>
+      )}
+
       {/* Header Card */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
         <div className="flex items-center gap-4">
-          <div className="h-14 w-14 rounded-full bg-primary-custom text-white flex items-center justify-center font-black text-lg border-2 border-accent-custom shadow-xs shrink-0">
-            {myEmployee.fullName.substring(0, 2).toUpperCase()}
-          </div>
+          {myEmployee.photoUrl ? (
+            <img
+              src={myEmployee.photoUrl}
+              alt={myEmployee.fullName}
+              className="h-14 w-14 rounded-full object-cover border-2 border-accent-custom shadow-xs shrink-0"
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div className="h-14 w-14 rounded-full bg-primary-custom text-white flex items-center justify-center font-black text-lg border-2 border-accent-custom shadow-xs shrink-0">
+              {myEmployee.fullName.substring(0, 2).toUpperCase()}
+            </div>
+          )}
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-lg font-extrabold text-slate-800">{myEmployee.fullName}</h1>
@@ -213,6 +281,9 @@ export default function MyProfileView({
             </div>
             <p className="text-xs text-slate-500 font-medium mt-0.5">
               {myEmployee.position} • {myDepartment?.name || "Department Assigned"} • ID: <span className="font-mono font-bold text-slate-700">{myEmployee.employeeId}</span>
+            </p>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Reporting Manager: <span className="font-semibold text-slate-600">{reportingManagerName}</span> • Hired: {myEmployee.hireDate}
             </p>
           </div>
         </div>
@@ -265,6 +336,26 @@ export default function MyProfileView({
               <span className="font-bold text-primary-custom mt-1 block">{myEmployee.email}</span>
             </div>
           </div>
+
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+              <GraduationCap className="h-4 w-4 text-primary-custom" />
+              Educational Qualifications
+            </h3>
+            {(!myEmployee.education || myEmployee.education.length === 0) ? (
+              <p className="text-xs text-slate-400 italic">No educational qualifications recorded on your HR file yet.</p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {myEmployee.education.map((ed) => (
+                  <div key={ed.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                    <p className="font-extrabold text-slate-800">{ed.qualification} — {ed.fieldOfStudy}</p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">{ed.institution} • Class of {ed.graduationYear}</p>
+                    {ed.gradeOrHonors && <p className="text-[10px] text-slate-500 mt-0.5">Honors: {ed.gradeOrHonors}</p>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -303,9 +394,40 @@ export default function MyProfileView({
               <span className="font-semibold text-slate-600 mt-1 block">{myEmployee.createdDate}</span>
             </div>
             <div>
+              <span className="block text-[10px] font-bold uppercase text-slate-400">Reporting Manager</span>
+              <span className="font-bold text-slate-800 mt-1 block">{reportingManagerName}</span>
+            </div>
+            <div>
               <span className="block text-[10px] font-bold uppercase text-slate-400">Last HR Verification</span>
               <span className="font-semibold text-slate-600 mt-1 block">{myEmployee.updatedDate}</span>
             </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+              <History className="h-4 w-4 text-primary-custom" />
+              Employment History
+            </h3>
+            {(!myEmployee.employmentHistory || myEmployee.employmentHistory.length === 0) ? (
+              <p className="text-xs text-slate-400 italic">
+                Initial appointment on {myEmployee.hireDate} as {myEmployee.position}.
+              </p>
+            ) : (
+              <div className="space-y-2 text-xs">
+                {myEmployee.employmentHistory.map((eh) => (
+                  <div key={eh.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-slate-800">{eh.title}</p>
+                      <p className="text-[11px] text-slate-600">{eh.departmentOrOrganization}</p>
+                      {eh.remarks && <p className="text-[10px] text-slate-500 mt-0.5">{eh.remarks}</p>}
+                    </div>
+                    <span className="text-[11px] font-bold text-primary-custom shrink-0">
+                      {eh.startDate} – {eh.endDate || "Present"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -344,8 +466,120 @@ export default function MyProfileView({
               <span className="font-bold text-slate-800 mt-1 block">{myEmployee.altPhoneNumber || "-"}</span>
             </div>
             <div>
-              <span className="block text-[10px] font-bold uppercase text-slate-400">Residential Address</span>
+              <span className="block text-[10px] font-bold uppercase text-slate-400">Residential Address (HR Approval Required)</span>
               <span className="font-bold text-slate-800 mt-1 block">{myEmployee.address || "-"}</span>
+            </div>
+          </div>
+
+          {/* Bounded Direct Self-Edit: Alternative Phone & Emergency Contacts ONLY */}
+          <div className="pt-4 border-t border-slate-100 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                  Self-Service Emergency Contacts &amp; Secondary Phone
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  You may directly update your alternative phone and emergency contacts. Core phone, email, and address changes require HR approval.
+                </p>
+              </div>
+              {onSaveSelfServiceContact && (
+                <button
+                  type="button"
+                  disabled={savingSelfContact}
+                  onClick={handleSaveSelfServiceContacts}
+                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{savingSelfContact ? "Saving..." : "Save Contact Updates"}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="max-w-sm space-y-1">
+              <label className="block text-xs font-bold text-slate-700">Alternative Phone Number</label>
+              <input
+                type="text"
+                value={selfAltPhone}
+                onChange={(e) => setSelfAltPhone(e.target.value)}
+                placeholder="+251 9xx xxx xxx"
+                className="w-full px-3 py-2 border rounded-lg text-xs"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700">
+                  Emergency Contacts ({selfEmergencyContacts.length})
+                </span>
+                {onSaveSelfServiceContact && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelfEmergencyContacts((p) => [
+                        ...p,
+                        { id: `EC_${Date.now()}`, fullName: "", relationship: "", phoneNumber: "" },
+                      ])
+                    }
+                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold rounded-lg flex items-center gap-1"
+                  >
+                    <Plus className="h-3 w-3" /> Add Contact
+                  </button>
+                )}
+              </div>
+
+              {selfEmergencyContacts.length === 0 ? (
+                <p className="text-xs text-slate-400 italic">No emergency contacts registered yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {selfEmergencyContacts.map((ec, idx) => (
+                    <div key={ec.id} className="grid grid-cols-1 sm:grid-cols-4 gap-2 p-2.5 bg-slate-50 border rounded-lg items-center">
+                      <input
+                        type="text"
+                        placeholder="Full Name *"
+                        value={ec.fullName}
+                        onChange={(e) =>
+                          setSelfEmergencyContacts((p) =>
+                            p.map((x, i) => (i === idx ? { ...x, fullName: e.target.value } : x))
+                          )
+                        }
+                        className="px-2.5 py-1.5 border rounded text-xs bg-white"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Relationship *"
+                        value={ec.relationship}
+                        onChange={(e) =>
+                          setSelfEmergencyContacts((p) =>
+                            p.map((x, i) => (i === idx ? { ...x, relationship: e.target.value } : x))
+                          )
+                        }
+                        className="px-2.5 py-1.5 border rounded text-xs bg-white"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Phone Number *"
+                        value={ec.phoneNumber}
+                        onChange={(e) =>
+                          setSelfEmergencyContacts((p) =>
+                            p.map((x, i) => (i === idx ? { ...x, phoneNumber: e.target.value } : x))
+                          )
+                        }
+                        className="px-2.5 py-1.5 border rounded text-xs bg-white"
+                      />
+                      <div className="flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setSelfEmergencyContacts((p) => p.filter((_, i) => i !== idx))}
+                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+                          title="Remove contact"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -65,13 +65,18 @@ export default function MedicalManagement({
   onUpdateConfig,
   onLogAction
 }: MedicalManagementProps) {
-  const canCreate = permissions ? permissions.actions.create : currentUser?.role !== "Auditor";
-  const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor";
-  const canDelete = permissions ? permissions.actions.delete : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer");
-  const canApprove = permissions ? permissions.actions.approve : currentUser?.role === "Administrator";
-  const canExport = permissions ? permissions.actions.export : true;
+  const isEmployee = currentUser?.role === "Employee";
+  const canCreate = !isEmployee && (permissions ? permissions.actions.create : currentUser?.role !== "Auditor");
+  const canEdit = !isEmployee && (permissions ? permissions.actions.edit : currentUser?.role !== "Auditor");
+  const canDelete = !isEmployee && (permissions ? permissions.actions.delete : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer"));
+  const canApprove = !isEmployee && (permissions ? permissions.actions.approve : currentUser?.role === "Administrator");
+  const canExport = !isEmployee && (permissions ? permissions.actions.export : true);
+  const canPrint = !isEmployee && (permissions ? permissions.actions.print : canExport);
 
   const canViewSub = (subId: string) => {
+    if (isEmployee && (subId === "policy" || subId === "reports")) {
+      return false;
+    }
     if (!permissions) {
       if (subId === "policy") return currentUser?.role === "Administrator" || currentUser?.role === "Auditor";
       return true;
@@ -79,7 +84,6 @@ export default function MedicalManagement({
     return permissions.submenus[subId] !== false;
   };
 
-  const isEmployee = currentUser?.role === "Employee";
   const isDeptHead = currentUser?.role === "Department Head";
   const managedDeptIds = useMemo(
     () => (isDeptHead ? getDepartmentHeadManagedDeptIds(currentUser, departments, employees) : []),
@@ -149,9 +153,11 @@ export default function MedicalManagement({
   // Calculate per-employee medical summary (Employee Expenses, Family Expenses, Remaining Allocation)
   const employeeMedicalSummaries = useMemo(() => {
     const defaultAllocation = medicalPolicy.defaultFamilyAllocationETB || 100000;
-    const isEmployee = currentUser?.role === "Employee";
     return activeEmployees.map(emp => {
-      if (isEmployee && emp.employeeId !== currentUser?.employeeId) return null;
+      const empMatchesUser =
+        (currentUser?.employeeId && emp.employeeId === currentUser.employeeId) ||
+        (currentUser?.email && emp.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase());
+      if (isEmployee && !empMatchesUser) return null;
       const empExpenses = medicalExpenses
         .filter(m => m.employeeId === emp.employeeId && m.beneficiaryType === "Employee")
         .reduce((sum, m) => sum + (m.amountETB || 0), 0);
@@ -1495,13 +1501,15 @@ export default function MedicalManagement({
                 <option value="claims">All Medical Expense Claims Log</option>
               </select>
 
+              {canPrint && (
+                <ReportPrintButton
+                  printData={buildMedicalReportPayload}
+                  companyConfig={companyConfig}
+                  id="btn-print-medical-report"
+                />
+              )}
               {canExport && (
                 <>
-                  <ReportPrintButton
-                    printData={buildMedicalReportPayload}
-                    companyConfig={companyConfig}
-                    id="btn-print-medical-report"
-                  />
                   <ReportPDFExportButton
                     reportData={buildMedicalReportPayload}
                     companyConfig={companyConfig}

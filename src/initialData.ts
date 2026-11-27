@@ -230,6 +230,49 @@ export const DEFAULT_COMPANY_CONFIG: CompanyConfig = {
     requiresInvoiceNumber: true,
     currencySymbol: "ETB"
   },
+  benefitsPolicyConfig: {
+    insurancePlans: [
+      {
+        id: "INS_GPA",
+        name: "Group Personal Accident & Life Insurance",
+        provider: "Ethiopian Insurance Corporation (EIC)",
+        coverageAmountETB: 1500000,
+        description: "24-hour occupational and non-occupational life and disability protection for confirmed staff.",
+        eligibility: "All Active Permanent & Contract Employees"
+      },
+      {
+        id: "INS_MED",
+        name: "Corporate Inpatient & Outpatient Medical Cover",
+        provider: "Ethio-Re Staff Medical Scheme",
+        coverageAmountETB: 100000,
+        description: "Unlimited employee medical reimbursement plus aggregate annual dependent coverage of 100,000 ETB.",
+        eligibility: "Employee & Registered Eligible Dependents"
+      }
+    ],
+    welfareBenefits: [
+      {
+        id: "WEL_PENSION",
+        name: "Statutory & Corporate Pension Contribution",
+        category: "Retirement Welfare",
+        entitlement: "11% Employer + 7% Employee Monthly Contribution",
+        description: "Registered Private Organizations Employees Social Security Scheme contribution remitted monthly."
+      },
+      {
+        id: "WEL_LOAN",
+        name: "Staff Emergency & Housing Assistance Program",
+        category: "Financial Welfare",
+        entitlement: "Subject to Service Tenure & HR Policy",
+        description: "Staff welfare assistance, emergency salary advance, and housing support administered through HR & Finance."
+      },
+      {
+        id: "WEL_DEV",
+        name: "Professional Reinsurance & Tuition Sponsorship",
+        category: "Career & Welfare",
+        entitlement: "Annual Training & Certification Budget",
+        description: "Company sponsorship for CII, actuarial exams, and accredited professional training courses."
+      }
+    ]
+  },
   emailSettings: {
     enableEmployeeEmails: true,
     provider: "Microsoft 365 Exchange Online",

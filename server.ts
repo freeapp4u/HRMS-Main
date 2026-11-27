@@ -1,10 +1,21 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
+import fs from 'fs';
 import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
 
 dotenv.config();
+
+const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+const firebaseWebApiKey = (() => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
+    return typeof raw?.apiKey === 'string' ? raw.apiKey : '';
+  } catch {
+    return '';
+  }
+})();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -272,6 +283,54 @@ app.get('/api/logo-proxy', async (req, res) => {
     return res.send(buffer);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Unable to proxy logo image' });
+  }
+});
+
+// Server-side Firebase ID Token Verification for Automatic Employee Linking
+app.post('/api/auth/verify-linking-session', async (req, res) => {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const match = authHeader.match(/^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)$/);
+  if (!match) {
+    return res.status(401).json({ verified: false, error: 'Missing or malformed Firebase Authorization token.' });
+  }
+  const idToken = match[1];
+  if (!firebaseWebApiKey) {
+    return res.status(503).json({ verified: false, error: 'Firebase configuration unavailable on server.' });
+  }
+
+  try {
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseWebApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!lookupRes.ok) {
+      return res.status(401).json({ verified: false, error: 'Firebase session token could not be verified.' });
+    }
+    const lookupData = await lookupRes.json() as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean; disabled?: boolean }>;
+    };
+    const fbUser = lookupData?.users?.[0];
+    if (!fbUser || !fbUser.localId || !fbUser.email) {
+      return res.status(401).json({ verified: false, error: 'Authenticated Firebase user profile not found.' });
+    }
+    if (fbUser.disabled) {
+      return res.status(403).json({ verified: false, error: 'Firebase authentication account is disabled.' });
+    }
+    if (!fbUser.emailVerified) {
+      return res.status(403).json({ verified: false, error: 'Verified email address is required for automatic account linking.' });
+    }
+    return res.status(200).json({
+      verified: true,
+      uid: fbUser.localId,
+      email: fbUser.email.trim().toLowerCase(),
+      emailVerified: true,
+    });
+  } catch (err: any) {
+    return res.status(502).json({ verified: false, error: err?.message || 'Unable to reach Firebase Auth verification service.' });
   }
 });
 

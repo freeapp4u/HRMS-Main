@@ -26,9 +26,10 @@ export const parseTabPermission = (
     return { moduleId: "attendance", submenuId: sub };
   }
   if (tabId === "leaves" || tabId.startsWith("leaves_")) {
-    const sub = tabId.startsWith("leaves_")
+    let sub = tabId.startsWith("leaves_")
       ? tabId.replace("leaves_", "")
       : undefined;
+    if (sub === "applications") sub = "history";
     return { moduleId: "leaves", submenuId: sub };
   }
   if (tabId === "medical" || tabId.startsWith("medical_")) {
@@ -46,10 +47,17 @@ export const parseTabPermission = (
     return { moduleId: "payroll", submenuId: sub };
   }
   if (tabId === "documents" || tabId.startsWith("documents_")) {
-    const sub = tabId.startsWith("documents_")
+    let sub = tabId.startsWith("documents_")
       ? tabId.replace("documents_", "")
       : undefined;
+    if (sub === "promotion_transfer") sub = "promotion_letter";
     return { moduleId: "documents", submenuId: sub };
+  }
+  if (tabId === "training" || tabId.startsWith("training_")) {
+    const sub = tabId.startsWith("training_")
+      ? tabId.replace("training_", "")
+      : undefined;
+    return { moduleId: "training", submenuId: sub };
   }
   if (tabId === "requests" || tabId.startsWith("requests_")) {
     const sub = tabId.startsWith("requests_")

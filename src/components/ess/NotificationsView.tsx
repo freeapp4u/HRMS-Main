@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { User, EmployeeNotification, ModulePermission } from "../../types";
-import { Bell, Megaphone, CheckCheck, Send } from "lucide-react";
+import { Bell, Megaphone, CheckCheck, Send, FileText } from "lucide-react";
 import { validateAnnouncementForm, focusFirstInvalidField } from "../../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "../ui/FormFeedback";
 import { useToast } from "../ui/ToastProvider";
@@ -12,6 +12,7 @@ interface NotificationsViewProps {
   initialSubTab?: string;
   onMarkRead: (notificationId: string) => void;
   onPublishAnnouncement?: (announcement: EmployeeNotification) => Promise<boolean> | boolean;
+  onNavigateToModule?: (moduleRoute: string) => void;
 }
 
 export default function NotificationsView({
@@ -21,6 +22,7 @@ export default function NotificationsView({
   initialSubTab,
   onMarkRead,
   onPublishAnnouncement,
+  onNavigateToModule,
 }: NotificationsViewProps) {
   const { showSuccess, showError } = useToast();
   const isEmployee = currentUser?.role === "Employee";
@@ -159,19 +161,34 @@ export default function NotificationsView({
                       </div>
                       <p className="text-slate-600">{n.message}</p>
                       <p className="text-[10px] text-slate-400">
-                        {n.createdDate} • {n.module || "HR System"}
+                        {n.createdDate} • {n.module === "payroll_payslips" ? "Payslip" : n.module || "HR System"}
                       </p>
                     </div>
-                    {!read && (
-                      <button
-                        type="button"
-                        onClick={() => onMarkRead(n.id)}
-                        className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-primary-custom rounded-lg flex items-center gap-1 shrink-0"
-                      >
-                        <CheckCheck className="h-3.5 w-3.5" />
-                        Mark Read
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {n.module === "payroll_payslips" && onNavigateToModule && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!read) onMarkRead(n.id);
+                            onNavigateToModule("payroll_payslips");
+                          }}
+                          className="px-3 py-1.5 bg-primary-custom text-white hover:opacity-95 text-xs font-bold rounded-lg flex items-center gap-1.5"
+                        >
+                          <FileText className="h-3.5 w-3.5 text-accent-custom" />
+                          Open Payslip
+                        </button>
+                      )}
+                      {!read && (
+                        <button
+                          type="button"
+                          onClick={() => onMarkRead(n.id)}
+                          className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-primary-custom rounded-lg flex items-center gap-1 shrink-0"
+                        >
+                          <CheckCheck className="h-3.5 w-3.5" />
+                          Mark Read
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

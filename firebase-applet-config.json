@@ -1,9 +1,12 @@
 {
-  "projectId": "hrms-main-2d0ac",
-  "appId": "1:700649736414:web:4c524018cb0c2131a09a4f",
-  "apiKey": "AIzaSyBJntVr_yYCkDIwN7Ept3N6qYY2Lfz4m-M",
-  "authDomain": "hrms-main-2d0ac.firebaseapp.com",
-  "storageBucket": "hrms-main-2d0ac.firebasestorage.app",
-  "messagingSenderId": "700649736414",
-  "measurementId": ""
+  "projectId": "ethiopian-re-hrms",
+  "appId": "1:890391236442:web:b5b8fdce59123a683cad63",
+  "apiKey": "AIzaSyBgBTiDZzDM8y88KOBU8tsRo3vGlk_SCIk",
+  "authDomain": "ethiopian-re-hrms.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c",
+  "storageBucket": "ethiopian-re-hrms.firebasestorage.app",
+  "messagingSenderId": "890391236442",
+  "measurementId": "",
+  "oAuthClientId": "890391236442-3hot31q4sqmas0dmfffrfoadtrp4t75q.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

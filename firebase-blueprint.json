@@ -2,7 +2,7 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "An administrative operator, HR Officer, Department Head, Auditor, or Employee portal account.",
+      "description": "An administrative operator, HR Officer, Department Head, Accountant, Auditor, or Employee portal account.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -12,11 +12,27 @@
         "employeeId": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["Active", "Inactive", "Pending Verification", "Suspended"] },
         "emailVerified": { "type": "boolean" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
         "permissionOverrides": { "type": "object" },
         "createdDate": { "type": "string", "maxLength": 64 },
         "lastLogin": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "fullName", "email", "role", "status", "createdDate"]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Administrator pre-provisioned account role and employee linkage keyed by lowercase verified email.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 256, "pattern": "^[^@]+@[^@]+\\.[^@]+$" },
+        "fullName": { "type": "string", "maxLength": 256 },
+        "role": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": ["string", "null"], "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Pending Verification", "Suspended"] },
+        "updatedBy": { "type": "string", "maxLength": 256 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["email", "role", "status"]
     },
     "SystemRole": {
       "title": "SystemRole",
@@ -35,13 +51,14 @@
     },
     "RolePermissions": {
       "title": "RolePermissions",
-      "description": "Dynamic module, submenu, action, and dataScope permissions assigned to a role.",
+      "description": "Dynamic module, submenu, 8-action (view, create, edit, delete, approve, export, print, manage), submenuActions, and dataScope permissions assigned to a role.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "roleId": { "type": "string", "maxLength": 128 },
         "modulePermissions": { "type": "object" },
         "essMigrated": { "type": "boolean" },
+        "essCapabilitiesVersion": { "type": "number" },
         "updatedBy": { "type": "string", "maxLength": 256 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
@@ -82,6 +99,18 @@
         "employmentType": { "type": "string", "enum": ["Permanent", "Contract", "Temporary", "Intern"] },
         "hireDate": { "type": "string", "maxLength": 16 },
         "status": { "type": "string", "enum": ["Active", "Inactive"] },
+        "photoUrl": { "type": "string", "maxLength": 2048 },
+        "reportingManager": { "type": "string", "maxLength": 256 },
+        "reportingManagerId": { "type": "string", "maxLength": 128 },
+        "education": { "type": "array" },
+        "emergencyContacts": { "type": "array" },
+        "employmentHistory": { "type": "array" },
+        "uid": { "type": ["string", "null"], "maxLength": 128 },
+        "emailLower": { "type": "string", "maxLength": 256 },
+        "accountStatus": { "type": "string", "enum": ["Active", "Inactive", "Pending Verification", "Suspended"] },
+        "role": { "type": "string", "maxLength": 128 },
+        "accountLinkedAt": { "type": "string", "maxLength": 64 },
+        "accountLinkedBy": { "type": "string", "maxLength": 256 },
         "createdDate": { "type": "string", "maxLength": 64 },
         "createdBy": { "type": "string", "maxLength": 256 },
         "updatedDate": { "type": "string", "maxLength": 64 },
@@ -116,11 +145,13 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeEmail": { "type": "string", "maxLength": 256 },
         "date": { "type": "string", "maxLength": 16 },
         "checkInTime": { "type": "string", "maxLength": 16 },
         "checkOutTime": { "type": "string", "maxLength": 16 },
         "status": { "type": "string", "enum": ["Present", "Absent", "Late", "On Leave", "Half Day", "Other"] },
         "workingHours": { "type": "number" },
+        "overtimeHours": { "type": "number" },
         "lateStatus": { "type": "string", "enum": ["Yes", "No"] },
         "remarks": { "type": "string", "maxLength": 512 },
         "recordedBy": { "type": "string", "maxLength": 256 },
@@ -131,23 +162,210 @@
     },
     "LeaveRecord": {
       "title": "LeaveRecord",
-      "description": "An employee leave booking ledger entry.",
+      "description": "An HR-registered employee leave transaction ledger entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "leaveRefNo": { "type": ["string", "null"], "maxLength": 64 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": ["string", "null"], "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "departmentId": { "type": ["string", "null"], "maxLength": 128 },
+        "departmentName": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "leaveType": { "type": "string", "maxLength": 128 },
+        "leaveYear": { "type": ["string", "null"], "maxLength": 16 },
+        "startDate": { "type": "string", "maxLength": 16 },
+        "endDate": { "type": "string", "maxLength": 16 },
+        "daysCount": { "type": "number" },
+        "isHalfDay": { "type": ["boolean", "null"] },
+        "halfDayPeriod": { "type": ["string", "null"], "enum": ["Morning", "Afternoon", null] },
+        "manualDaysOverride": { "type": ["boolean", "null"] },
+        "daysOverrideReason": { "type": ["string", "null"], "maxLength": 512 },
+        "daysOverrideApprovedBy": { "type": ["string", "null"], "maxLength": 256 },
+        "reason": { "type": "string", "maxLength": 512 },
+        "status": { "type": "string", "enum": ["Active", "Completed", "Cancelled"] },
+        "approvalStatus": { "type": ["string", "null"], "enum": ["Pending", "Approved", "Rejected", null] },
+        "approvalReference": { "type": ["string", "null"], "maxLength": 128 },
+        "approvedBy": { "type": ["string", "null"], "maxLength": 256 },
+        "approvedDate": { "type": ["string", "null"], "maxLength": 64 },
+        "rejectionReason": { "type": ["string", "null"], "maxLength": 512 },
+        "remarks": { "type": "string", "maxLength": 512 },
+        "supportingDocumentUrl": { "type": ["string", "null"], "maxLength": 2048 },
+        "recordedBy": { "type": "string", "maxLength": 256 },
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": "string", "maxLength": 64 },
+        "isDeleted": { "type": ["boolean", "null"] }
+      },
+      "required": ["id", "employeeId", "leaveType", "startDate", "endDate", "daysCount", "reason", "status", "remarks", "recordedBy", "createdDate", "updatedDate"]
+    },
+    "LeaveTypeConfig": {
+      "title": "LeaveTypeConfig",
+      "description": "Configurable leave type policy, annual entitlement, and carry-over rules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 32 },
+        "description": { "type": "string", "maxLength": 512 },
+        "annualEntitlement": { "type": "number" },
+        "isPaid": { "type": "boolean" },
+        "accrualRule": { "type": "string", "enum": ["Annual", "Monthly", "Immediate"] },
+        "carryForwardEligible": { "type": "boolean" },
+        "maxCarryForwardDays": { "type": "number" },
+        "expirationPeriodMonths": { "type": "number" },
+        "requiresSupportingDocument": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["Active", "Inactive"] }
+      },
+      "required": ["id", "name", "code", "annualEntitlement", "isPaid", "accrualRule", "carryForwardEligible", "maxCarryForwardDays", "expirationPeriodMonths", "requiresSupportingDocument", "status"]
+    },
+    "LeaveEntitlement": {
+      "title": "LeaveEntitlement",
+      "description": "Annual leave entitlement and opening balance per employee, leave type, and leave year.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "employeeId": { "type": "string", "maxLength": 128 },
-        "leaveType": { "type": "string", "maxLength": 128 },
-        "startDate": { "type": "string", "maxLength": 16 },
-        "endDate": { "type": "string", "maxLength": 16 },
-        "daysCount": { "type": "number" },
-        "reason": { "type": "string", "maxLength": 512 },
-        "status": { "type": "string", "enum": ["Active", "Completed", "Cancelled"] },
-        "remarks": { "type": "string", "maxLength": 512 },
-        "recordedBy": { "type": "string", "maxLength": 256 },
-        "createdDate": { "type": "string", "maxLength": 64 },
+        "employeeName": { "type": ["string", "null"], "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "departmentId": { "type": ["string", "null"], "maxLength": 128 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "leaveTypeId": { "type": "string", "maxLength": 128 },
+        "leaveTypeName": { "type": "string", "maxLength": 128 },
+        "leaveYear": { "type": "string", "maxLength": 16 },
+        "openingBalance": { "type": "number" },
+        "annualEntitlement": { "type": "number" },
+        "openingIncludesCarryOver": { "type": ["boolean", "null"] },
+        "importedLeaveTaken": { "type": ["number", "null"] },
+        "importedAdditionalCredits": { "type": ["number", "null"] },
+        "importedLeaveAdjustments": { "type": ["number", "null"] },
+        "importedRemainingBalance": { "type": ["number", "null"] },
+        "approvalReference": { "type": ["string", "null"], "maxLength": 128 },
+        "remarks": { "type": ["string", "null"], "maxLength": 512 },
+        "importBatchId": { "type": ["string", "null"], "maxLength": 128 },
+        "source": { "type": ["string", "null"], "enum": ["Policy", "Manual", "CSV Import", null] },
+        "recordedBy": { "type": ["string", "null"], "maxLength": 256 },
+        "createdDate": { "type": ["string", "null"], "maxLength": 64 },
         "updatedDate": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "employeeId", "leaveType", "startDate", "endDate", "daysCount", "reason", "status", "remarks", "recordedBy", "createdDate", "updatedDate"]
+      "required": ["id", "employeeId", "leaveTypeId", "leaveTypeName", "leaveYear", "openingBalance", "annualEntitlement", "updatedDate"]
+    },
+    "EmployeeLeaveBalance": {
+      "title": "EmployeeLeaveBalance",
+      "description": "Reconciled employee leave balance snapshot per leave type and leave year.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": ["string", "null"], "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "departmentId": { "type": ["string", "null"], "maxLength": 128 },
+        "departmentName": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "leaveTypeId": { "type": "string", "maxLength": 128 },
+        "leaveTypeName": { "type": "string", "maxLength": 128 },
+        "leaveYear": { "type": "string", "maxLength": 16 },
+        "openingBalance": { "type": "number" },
+        "annualEntitlement": { "type": "number" },
+        "carriedForwardBalance": { "type": "number" },
+        "openingIncludesCarryOver": { "type": ["boolean", "null"] },
+        "additionalCredits": { "type": ["number", "null"] },
+        "totalAvailableLeave": { "type": ["number", "null"] },
+        "leaveUtilized": { "type": "number" },
+        "leaveAdjustments": { "type": ["number", "null"] },
+        "expiredLeave": { "type": "number" },
+        "remainingBalance": { "type": "number" },
+        "sourceLeaveYear": { "type": ["string", "null"], "maxLength": 16 },
+        "expirationDate": { "type": ["string", "null"], "maxLength": 16 },
+        "carryOverRemaining": { "type": ["number", "null"] },
+        "upcomingExpiringDays": { "type": ["number", "null"] },
+        "importBatchId": { "type": ["string", "null"], "maxLength": 128 },
+        "lastUpdated": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "leaveTypeId", "leaveTypeName", "leaveYear", "openingBalance", "annualEntitlement", "carriedForwardBalance", "leaveUtilized", "expiredLeave", "remainingBalance", "lastUpdated"]
+    },
+    "LeaveCarryOverRecord": {
+      "title": "LeaveCarryOverRecord",
+      "description": "HR-approved leave carry-over ledger record between leave years.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "departmentId": { "type": ["string", "null"], "maxLength": 128 },
+        "departmentName": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "leaveTypeId": { "type": "string", "maxLength": 128 },
+        "leaveTypeName": { "type": "string", "maxLength": 128 },
+        "sourceLeaveYear": { "type": "string", "maxLength": 16 },
+        "destinationLeaveYear": { "type": "string", "maxLength": 16 },
+        "unusedPreviousBalance": { "type": "number" },
+        "maxPolicyLimit": { "type": "number" },
+        "carryOverAmount": { "type": "number" },
+        "expiredAmount": { "type": "number" },
+        "expirationDate": { "type": ["string", "null"], "maxLength": 16 },
+        "approvalReference": { "type": ["string", "null"], "maxLength": 128 },
+        "importBatchId": { "type": ["string", "null"], "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Approved", "Expired", "Cancelled"] },
+        "recordedDate": { "type": "string", "maxLength": 64 },
+        "recordedBy": { "type": "string", "maxLength": 256 },
+        "remarks": { "type": ["string", "null"], "maxLength": 512 }
+      },
+      "required": ["id", "employeeId", "employeeName", "leaveTypeId", "leaveTypeName", "sourceLeaveYear", "destinationLeaveYear", "unusedPreviousBalance", "maxPolicyLimit", "carryOverAmount", "expiredAmount", "status", "recordedDate", "recordedBy"]
+    },
+    "LeaveBalanceAdjustment": {
+      "title": "LeaveBalanceAdjustment",
+      "description": "HR/Admin manual adjustment ledger entry (Credit, Debit, Correction, Carry-Over, Expiry / Forfeiture).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeName": { "type": ["string", "null"], "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "leaveTypeId": { "type": "string", "maxLength": 128 },
+        "leaveTypeName": { "type": "string", "maxLength": 128 },
+        "leaveYear": { "type": "string", "maxLength": 16 },
+        "adjustmentType": { "type": "string", "enum": ["Credit", "Debit", "Correction", "Carry-Over", "Expiry / Forfeiture", "Manual Adjustment", "Year-End Carry Forward", "Expiration", "System Reset"] },
+        "amount": { "type": "number" },
+        "previousRemaining": { "type": "number" },
+        "newRemaining": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 512 },
+        "referenceDocument": { "type": ["string", "null"], "maxLength": 256 },
+        "importBatchId": { "type": ["string", "null"], "maxLength": 128 },
+        "performedBy": { "type": "string", "maxLength": 256 },
+        "recordedBy": { "type": ["string", "null"], "maxLength": 256 },
+        "dateRecorded": { "type": ["string", "null"], "maxLength": 64 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "leaveTypeId", "leaveTypeName", "leaveYear", "adjustmentType", "amount", "previousRemaining", "newRemaining", "reason", "performedBy", "timestamp"]
+    },
+    "LeaveImportLog": {
+      "title": "LeaveImportLog",
+      "description": "Audit log recording each unified multi-year leave CSV import batch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "importBatchId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "maxLength": 256 },
+        "importedBy": { "type": "string", "maxLength": 256 },
+        "importedDate": { "type": "string", "maxLength": 64 },
+        "openingBalanceInterpretation": { "type": "string", "enum": ["excludes_carry_over", "includes_carry_over"] },
+        "totalRecords": { "type": "number" },
+        "validRecords": { "type": "number" },
+        "invalidRecords": { "type": "number" },
+        "duplicateRecords": { "type": "number" },
+        "existingRecords": { "type": "number" },
+        "successfulRecords": { "type": "number" },
+        "updatedRecords": { "type": "number" },
+        "skippedRecords": { "type": "number" },
+        "failedRecords": { "type": "number" },
+        "yearsCovered": { "type": "array" },
+        "status": { "type": "string", "enum": ["Completed", "Completed with Skips", "Failed"] },
+        "remarks": { "type": ["string", "null"], "maxLength": 512 }
+      },
+      "required": ["id", "importBatchId", "filename", "importedBy", "importedDate", "openingBalanceInterpretation", "totalRecords", "validRecords", "invalidRecords", "duplicateRecords", "existingRecords", "successfulRecords", "updatedRecords", "skippedRecords", "failedRecords", "yearsCovered", "status"]
     },
     "PublicHoliday": {
       "title": "PublicHoliday",
@@ -211,23 +429,28 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeEmail": { "type": "string", "maxLength": 256 },
         "employeeName": { "type": "string", "maxLength": 256 },
         "beneficiaryType": { "type": "string", "enum": ["Employee", "Family Member"] },
-        "beneficiaryId": { "type": "string", "maxLength": 128 },
+        "familyMemberId": { "type": "string", "maxLength": 128 },
         "beneficiaryName": { "type": "string", "maxLength": 256 },
         "relationship": { "type": "string", "maxLength": 64 },
-        "serviceDescription": { "type": "string", "maxLength": 512 },
-        "providerName": { "type": "string", "maxLength": 256 },
+        "medicalService": { "type": "string", "maxLength": 512 },
+        "facilityName": { "type": "string", "maxLength": 256 },
         "expenseDate": { "type": "string", "maxLength": 16 },
         "invoiceNumber": { "type": "string", "maxLength": 128 },
         "amountETB": { "type": "number" },
-        "receiptAttachmentUrl": { "type": "string", "maxLength": 1024 },
+        "supportingDocumentUrl": { "type": "string", "maxLength": 1024 },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Paid", "Rejected"] },
+        "hrRequestId": { "type": "string", "maxLength": 128 },
+        "reviewedBy": { "type": "string", "maxLength": 256 },
+        "reviewedDate": { "type": "string", "maxLength": 64 },
         "remarks": { "type": "string", "maxLength": 512 },
-        "status": { "type": "string", "enum": ["Paid", "Pending", "Rejected"] },
         "recordedBy": { "type": "string", "maxLength": 256 },
-        "createdDate": { "type": "string", "maxLength": 64 }
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "employeeId", "employeeName", "beneficiaryType", "beneficiaryName", "relationship", "serviceDescription", "providerName", "expenseDate", "invoiceNumber", "amountETB", "status", "recordedBy", "createdDate"]
+      "required": ["id", "employeeId", "employeeName", "beneficiaryType", "beneficiaryName", "relationship", "medicalService", "facilityName", "expenseDate", "invoiceNumber", "amountETB", "recordedBy", "createdDate", "updatedDate"]
     },
     "SalaryComponent": {
       "title": "SalaryComponent",
@@ -425,25 +648,33 @@
     },
     "HRRequest": {
       "title": "HRRequest",
-      "description": "Employee self-service request for profile updates, attendance corrections, letters, or general HR inquiries.",
+      "description": "Employee self-service request for profile updates, attendance corrections, or general HR inquiries.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
-        "requestType": { "type": "string", "enum": ["profile_update", "attendance_correction", "letter_request", "general_hr"] },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "departmentId": { "type": ["string", "null"], "maxLength": 128 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "requestType": { "type": "string", "enum": ["profile_update", "attendance_correction", "letter_request", "medical_reimbursement", "training_request", "general_hr"] },
+        "category": { "type": "string", "maxLength": 128 },
         "subject": { "type": "string", "maxLength": 256 },
         "description": { "type": "string", "maxLength": 2000 },
         "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Cancelled"] },
-        "requestedChanges": { "type": "object" },
-        "attendanceCorrection": { "type": "object" },
-        "reviewedBy": { "type": "string", "maxLength": 256 },
-        "reviewedDate": { "type": "string", "maxLength": 64 },
-        "reviewComments": { "type": "string", "maxLength": 1000 },
-        "createdDate": { "type": "string", "maxLength": 64 },
+        "proposedProfileChanges": { "type": ["object", "null"] },
+        "attendanceCorrection": { "type": ["object", "null"] },
+        "letterRequest": { "type": ["object", "null"] },
+        "medicalReimbursement": { "type": ["object", "null"] },
+        "trainingRequest": { "type": ["object", "null"] },
+        "approvalHistory": { "type": ["array", "null"] },
+        "reviewedBy": { "type": ["string", "null"], "maxLength": 256 },
+        "reviewedDate": { "type": ["string", "null"], "maxLength": 64 },
+        "reviewComments": { "type": ["string", "null"], "maxLength": 1000 },
+        "submittedDate": { "type": "string", "maxLength": 64 },
         "updatedDate": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "employeeId", "employeeName", "requestType", "subject", "description", "status", "createdDate", "updatedDate"]
+      "required": ["id", "employeeId", "employeeName", "requestType", "subject", "description", "status", "submittedDate", "updatedDate"]
     },
     "EmployeeNotification": {
       "title": "EmployeeNotification",
@@ -454,16 +685,17 @@
         "title": { "type": "string", "maxLength": 256 },
         "message": { "type": "string", "maxLength": 2000 },
         "category": { "type": "string", "enum": ["personal", "announcement"] },
-        "recipientEmployeeId": { "type": "string", "maxLength": 128 },
-        "recipientEmail": { "type": "string", "maxLength": 256 },
+        "recipientEmployeeId": { "type": ["string", "null"], "maxLength": 128 },
+        "recipientEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
         "isRead": { "type": "boolean" },
         "readByUserIds": { "type": "array" },
-        "relatedModule": { "type": "string", "maxLength": 64 },
-        "relatedRecordId": { "type": "string", "maxLength": 128 },
+        "module": { "type": ["string", "null"], "maxLength": 64 },
+        "relatedRecordId": { "type": ["string", "null"], "maxLength": 128 },
         "createdDate": { "type": "string", "maxLength": 64 },
         "createdBy": { "type": "string", "maxLength": 256 }
       },
-      "required": ["id", "title", "message", "category", "isRead", "createdDate", "createdBy"]
+      "required": ["id", "title", "message", "category", "createdDate", "createdBy"]
     },
     "DriveAssociation": {
       "title": "DriveAssociation",
@@ -471,18 +703,143 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "fileId": { "type": "string", "maxLength": 256 },
+        "fileId": { "type": "string", "maxLength": 512 },
         "fileName": { "type": "string", "maxLength": 256 },
-        "fileLink": { "type": "string", "maxLength": 1024 },
-        "storagePath": { "type": "string", "maxLength": 512 },
+        "mimeType": { "type": "string", "maxLength": 128 },
+        "webViewLink": { "type": "string", "maxLength": 2048 },
         "targetType": { "type": "string", "enum": ["Employee", "Department"] },
         "targetId": { "type": "string", "maxLength": 128 },
-        "targetName": { "type": "string", "maxLength": 256 },
-        "documentCategory": { "type": "string", "enum": ["Employment Contract", "Appointment Letter", "Promotion & Transfer Letter", "Other Personal HR Document"] },
-        "linkedBy": { "type": "string", "maxLength": 256 },
-        "linkedDate": { "type": "string", "maxLength": 64 }
+        "documentCategory": { "type": ["string", "null"], "enum": ["Employment Contract", "Appointment Letter", "Promotion Letter", "Transfer Letter", "Salary Adjustment Letter", "Confirmation Letter", "Promotion & Transfer Letter", "Other Personal HR Document", null] },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "associatedBy": { "type": "string", "maxLength": 256 },
+        "associatedDate": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "fileId", "fileName", "fileLink", "targetType", "targetId", "targetName", "linkedBy", "linkedDate"]
+      "required": ["id", "fileId", "fileName", "webViewLink", "targetType", "targetId", "associatedBy", "associatedDate"]
+    },
+    "SalaryAdjustmentRequest": {
+      "title": "SalaryAdjustmentRequest",
+      "description": "HR salary adjustment request requiring formal approval prior to updating official EmployeeSalaryStructure and Payslip view.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestRefNo": { "type": "string", "maxLength": 64 },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "departmentId": { "type": "string", "maxLength": 128 },
+        "departmentName": { "type": "string", "maxLength": 256 },
+        "position": { "type": "string", "maxLength": 128 },
+        "adjustmentType": { "type": "string", "enum": ["Annual Increment", "Promotion Adjustment", "Market Adjustment", "Allowance Revision", "Merit Increase", "Correction", "Other"] },
+        "currentBasicSalary": { "type": "number" },
+        "proposedBasicSalary": { "type": "number" },
+        "salaryDifference": { "type": "number" },
+        "percentageChange": { "type": ["number", "null"] },
+        "effectiveDate": { "type": "string", "maxLength": 16 },
+        "reason": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Draft", "Submitted", "Pending Approval", "Approved", "Rejected", "Cancelled"] },
+        "applicationStatus": { "type": "string", "enum": ["Not Applicable", "Scheduled", "Applied", "Failed"] },
+        "requestedBy": { "type": "string", "maxLength": 256 },
+        "requestedByName": { "type": "string", "maxLength": 256 },
+        "requestedDate": { "type": "string", "maxLength": 64 },
+        "approvedBy": { "type": "string", "maxLength": 256 },
+        "approvalDate": { "type": "string", "maxLength": 64 },
+        "appliedDate": { "type": "string", "maxLength": 64 },
+        "salaryRevisionId": { "type": "string", "maxLength": 128 },
+        "notificationId": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 256 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "requestRefNo", "employeeId", "employeeName", "adjustmentType", "currentBasicSalary", "proposedBasicSalary", "effectiveDate", "reason", "status", "applicationStatus", "requestedBy", "requestedDate", "updatedBy", "updatedDate"]
+    },
+    "PayslipAccessLog": {
+      "title": "PayslipAccessLog",
+      "description": "Append-only audit log recording employee payslip and approved salary record views/downloads.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 256 },
+        "action": { "type": "string", "enum": ["View Payslip", "Download Payslip", "Print Payslip", "View Approved Salary Record"] },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "referenceLabel": { "type": "string", "maxLength": 256 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "userId", "userEmail", "action", "referenceId", "timestamp"]
+    },
+    "TrainingRecord": {
+      "title": "TrainingRecord",
+      "description": "Employee training course enrollment, completion, and certificate metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "courseTitle": { "type": "string", "maxLength": 256 },
+        "provider": { "type": "string", "maxLength": 256 },
+        "category": { "type": "string", "maxLength": 64 },
+        "mode": { "type": "string", "maxLength": 64 },
+        "startDate": { "type": "string", "maxLength": 16 },
+        "endDate": { "type": "string", "maxLength": 16 },
+        "durationHours": { "type": "number" },
+        "status": { "type": "string", "enum": ["Scheduled", "In Progress", "Completed", "Cancelled"] },
+        "certificateTitle": { "type": ["string", "null"], "maxLength": 256 },
+        "certificateNumber": { "type": ["string", "null"], "maxLength": 128 },
+        "certificateUrl": { "type": ["string", "null"], "maxLength": 2048 },
+        "recordedBy": { "type": "string", "maxLength": 256 },
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "employeeName", "courseTitle", "provider", "startDate", "endDate", "status", "recordedBy", "createdDate", "updatedDate"]
+    },
+    "PerformanceEvaluation": {
+      "title": "PerformanceEvaluation",
+      "description": "Employee performance appraisal, ratings, and personal development plans.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "reviewPeriod": { "type": "string", "maxLength": 128 },
+        "evaluationDate": { "type": "string", "maxLength": 16 },
+        "reviewerName": { "type": "string", "maxLength": 256 },
+        "overallScore": { "type": "number" },
+        "maxScore": { "type": "number" },
+        "ratingLabel": { "type": "string", "maxLength": 64 },
+        "keyStrengths": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Draft", "Published", "Acknowledged"] },
+        "recordedBy": { "type": "string", "maxLength": 256 },
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "employeeName", "reviewPeriod", "evaluationDate", "reviewerName", "overallScore", "ratingLabel", "status", "recordedBy", "createdDate", "updatedDate"]
+    },
+    "EmployeeBenefit": {
+      "title": "EmployeeBenefit",
+      "description": "Employee-specific insurance policies and welfare benefits enrollment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
+        "benefitCategory": { "type": "string", "enum": ["Insurance", "Medical", "Welfare", "Allowance", "Other"] },
+        "benefitName": { "type": "string", "maxLength": 256 },
+        "provider": { "type": ["string", "null"], "maxLength": 256 },
+        "policyNumber": { "type": ["string", "null"], "maxLength": 128 },
+        "coverageAmountETB": { "type": ["number", "null"] },
+        "entitlementSummary": { "type": "string", "maxLength": 512 },
+        "effectiveDate": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["Active", "Pending", "Expired", "Inactive"] },
+        "recordedBy": { "type": "string", "maxLength": 256 },
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "employeeName", "benefitCategory", "benefitName", "entitlementSummary", "effectiveDate", "status", "recordedBy", "createdDate", "updatedDate"]
     }
   },
   "firestore": {
@@ -504,7 +861,35 @@
     },
     "leaves": {
       "schema": "LeaveRecord",
-      "description": "Leave bookings"
+      "description": "HR-registered leave transaction records"
+    },
+    "leave_types": {
+      "schema": "LeaveTypeConfig",
+      "description": "Configurable leave types, annual entitlements, and carry-over policies"
+    },
+    "leave_entitlements": {
+      "schema": "LeaveEntitlement",
+      "description": "Annual leave entitlements and opening balances per employee and leave year"
+    },
+    "leave_balances": {
+      "schema": "EmployeeLeaveBalance",
+      "description": "Reconciled leave balance snapshots per employee, leave type, and leave year"
+    },
+    "leave_carry_overs": {
+      "schema": "LeaveCarryOverRecord",
+      "description": "HR-approved leave carry-over ledger records"
+    },
+    "leave_adjustments": {
+      "schema": "LeaveBalanceAdjustment",
+      "description": "HR and Administrator leave balance adjustment ledger records"
+    },
+    "leave_audit_logs": {
+      "schema": "ActivityLog",
+      "description": "Immutable leave transaction, carry-over, adjustment, and recalculation audit logs"
+    },
+    "leave_import_logs": {
+      "schema": "LeaveImportLog",
+      "description": "Immutable batch audit logs for unified multi-year leave CSV imports"
     },
     "holidays": {
       "schema": "PublicHoliday",
@@ -589,6 +974,34 @@
     "drive_associations": {
       "schema": "DriveAssociation",
       "description": "Linked HR documents and categories associated with employees and departments"
+    },
+    "salary_adjustments": {
+      "schema": "SalaryAdjustmentRequest",
+      "description": "Salary adjustment approval workflow requests and application status tracking"
+    },
+    "payslip_access_logs": {
+      "schema": "PayslipAccessLog",
+      "description": "Append-only employee payslip and approved salary record view/download audit logs"
+    },
+    "training_records": {
+      "schema": "TrainingRecord",
+      "description": "Employee training history and certificate records"
+    },
+    "performance_evaluations": {
+      "schema": "PerformanceEvaluation",
+      "description": "Employee performance evaluation ratings and development plans"
+    },
+    "employee_benefits": {
+      "schema": "EmployeeBenefit",
+      "description": "Employee insurance policies and welfare benefits"
+    },
+    "user_invites": {
+      "schema": "UserInvite",
+      "description": "Administrator pre-provisioned role and employee linkage documents keyed by lowercase email"
+    },
+    "email_delivery_logs": {
+      "schema": "EmailActivityLog",
+      "description": "Server-side Microsoft 365 email delivery logs written by Cloud Functions"
     }
   }
 }

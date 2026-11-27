@@ -619,6 +619,7 @@ export function validateLeaveApplicationForm(input: {
   recordId?: string;
   employeeId: string;
   leaveType: string;
+  leaveYear?: string;
   startDate: string;
   endDate: string;
   daysCount: number;
@@ -626,6 +627,8 @@ export function validateLeaveApplicationForm(input: {
   supportingDocumentUrl?: string;
   leaveTypeConfig?: LeaveTypeConfig;
   remainingBalance?: number;
+  manualDaysOverride?: boolean;
+  daysOverrideReason?: string;
   existingLeaves: LeaveRecord[];
   mode: "add" | "edit";
 }): ValidationResult {
@@ -636,6 +639,9 @@ export function validateLeaveApplicationForm(input: {
   }
   if (!input.leaveType) {
     errors.leaveType = "Please select a leave type.";
+  }
+  if (input.leaveYear !== undefined && !input.leaveYear.trim()) {
+    errors.leaveYear = "Leave year is required.";
   }
   if (!input.startDate) {
     errors.startDate = "Start date is required.";
@@ -661,10 +667,14 @@ export function validateLeaveApplicationForm(input: {
       "Selected date range contains 0 working days (only weekends or public holidays). Choose at least one working day.";
   }
 
+  if (input.manualDaysOverride && !input.daysOverrideReason?.trim()) {
+    errors.daysOverrideReason = "An Admin justification is required when overriding calculated leave days.";
+  }
+
   if (!input.reason.trim()) {
-    errors.reason = "Please provide a reason for this leave request.";
+    errors.reason = "Please provide remarks or a reason for this leave record.";
   } else if (input.reason.trim().length < 3) {
-    errors.reason = "Reason must be at least 3 characters long.";
+    errors.reason = "Remarks/reason must be at least 3 characters long.";
   }
 
   if (input.leaveTypeConfig?.requiresSupportingDocument && !input.supportingDocumentUrl?.trim()) {
@@ -680,8 +690,10 @@ export function validateLeaveApplicationForm(input: {
   ) {
     const overlapping = input.existingLeaves.find(
       (l) =>
+        !l.isDeleted &&
         l.employeeId === input.employeeId &&
         l.status !== "Cancelled" &&
+        l.approvalStatus !== "Rejected" &&
         (input.mode === "add" || l.id !== input.recordId) &&
         !(input.endDate < l.startDate || input.startDate > l.endDate)
     );
@@ -705,6 +717,8 @@ export function validateLeaveApplicationForm(input: {
 export function validateLeaveAdjustmentForm(input: {
   employeeId: string;
   leaveTypeId: string;
+  leaveYear?: string;
+  adjustmentType?: string;
   amount: string;
   reason: string;
   currentRemaining?: number;
@@ -713,23 +727,66 @@ export function validateLeaveAdjustmentForm(input: {
 
   if (!input.employeeId) errors.adjEmployeeId = "Please select an employee.";
   if (!input.leaveTypeId) errors.adjLeaveTypeId = "Please select a leave type.";
+  if (input.leaveYear !== undefined && !input.leaveYear.trim()) {
+    errors.adjLeaveYear = "Leave year is required.";
+  }
 
   const numAmount = Number(input.amount);
+  const adjType = input.adjustmentType || "Manual Adjustment";
+  const isDebitType = adjType === "Debit" || adjType === "Expiry / Forfeiture" || adjType === "Expiration";
+  const isCreditType = adjType === "Credit" || adjType === "Carry-Over";
+
   if (input.amount.trim() === "" || Number.isNaN(numAmount) || !Number.isFinite(numAmount)) {
     errors.adjAmount = "Enter a valid numeric adjustment value.";
   } else if (numAmount === 0) {
     errors.adjAmount = "Adjustment amount cannot be zero.";
-  } else if (
-    typeof input.currentRemaining === "number" &&
-    input.currentRemaining + numAmount < 0
-  ) {
-    errors.adjAmount = `Deduction exceeds current remaining balance (${input.currentRemaining} days).`;
+  } else if ((isDebitType || isCreditType) && numAmount < 0) {
+    errors.adjAmount = `Enter a positive number of days for "${adjType}" adjustments.`;
+  } else if (typeof input.currentRemaining === "number") {
+    const effectiveDelta = isDebitType ? -Math.abs(numAmount) : numAmount;
+    if (input.currentRemaining + effectiveDelta < 0) {
+      errors.adjAmount = `Deduction exceeds current remaining balance (${input.currentRemaining} days).`;
+    }
   }
 
   if (!input.reason.trim()) {
     errors.adjReason = "A clear justification reason is required for leave balance adjustments.";
   }
 
+  return buildValidationResult(errors);
+}
+
+export function validateCarryOverForm(input: {
+  employeeId: string;
+  leaveTypeId: string;
+  sourceLeaveYear: string;
+  destinationLeaveYear: string;
+  carryOverAmount: number;
+  unusedPreviousBalance: number;
+  maxPolicyLimit: number;
+  carryForwardEligible: boolean;
+  isDuplicate: boolean;
+}): ValidationResult {
+  const errors: Record<string, string> = {};
+  if (!input.employeeId) errors.coEmployeeId = "Please select an employee.";
+  if (!input.leaveTypeId) errors.coLeaveTypeId = "Please select a leave type.";
+  if (!input.sourceLeaveYear.trim()) errors.coSourceYear = "Source leave year is required.";
+  if (!input.destinationLeaveYear.trim()) {
+    errors.coDestYear = "Destination leave year is required.";
+  } else if (input.destinationLeaveYear.trim() === input.sourceLeaveYear.trim()) {
+    errors.coDestYear = "Destination leave year must differ from source leave year.";
+  }
+  if (!input.carryForwardEligible) {
+    errors.coAmount = "This leave policy is not eligible for carry-over.";
+  } else if (input.isDuplicate) {
+    errors.coAmount = `Carry-over from ${input.sourceLeaveYear} to ${input.destinationLeaveYear} has already been recorded for this employee and leave type.`;
+  } else if (Number.isNaN(input.carryOverAmount) || input.carryOverAmount <= 0) {
+    errors.coAmount = "Carry-over days must be greater than 0.";
+  } else if (input.carryOverAmount > input.unusedPreviousBalance) {
+    errors.coAmount = `Carry-over (${input.carryOverAmount} d) cannot exceed unused previous balance (${input.unusedPreviousBalance} d).`;
+  } else if (input.carryOverAmount > input.maxPolicyLimit) {
+    errors.coAmount = `Carry-over (${input.carryOverAmount} d) cannot exceed configured policy limit (${input.maxPolicyLimit} d).`;
+  }
   return buildValidationResult(errors);
 }
 
@@ -1279,7 +1336,7 @@ export function validateRoleModalForm(
 // ======================================================
 
 export function validateHRRequestForm(input: {
-  requestType: "profile_update" | "attendance_correction" | "general_hr";
+  requestType: "profile_update" | "attendance_correction" | "letter_request" | "medical_reimbursement" | "training_request" | "general_hr";
   category: string;
   subject: string;
   description: string;
@@ -1289,6 +1346,15 @@ export function validateHRRequestForm(input: {
   attendanceDate?: string;
   requestedCheckIn?: string;
   requestedCheckOut?: string;
+  letterType?: string;
+  medicalService?: string;
+  facilityName?: string;
+  expenseDate?: string;
+  invoiceNumber?: string;
+  amountETB?: string | number;
+  courseTitle?: string;
+  trainingProvider?: string;
+  estimatedCostETB?: string | number;
 }): ValidationResult {
   const errors: Record<string, string> = {};
 
@@ -1350,6 +1416,135 @@ export function validateHRRequestForm(input: {
     }
   }
 
+  if (input.requestType === "letter_request") {
+    if (!input.letterType?.trim()) {
+      errors.reqLetterType = "Please select the official HR letter type.";
+    }
+  }
+
+  if (input.requestType === "medical_reimbursement") {
+    if (!input.medicalService?.trim()) {
+      errors.reqMedService = "Please describe the medical service or treatment.";
+    }
+    if (!input.facilityName?.trim()) {
+      errors.reqMedFacility = "Please enter the hospital, clinic, or pharmacy name.";
+    }
+    if (!input.expenseDate || !isValidDateString(input.expenseDate)) {
+      errors.reqMedDate = "Please select a valid expense date.";
+    } else if (isFutureDate(input.expenseDate)) {
+      errors.reqMedDate = "Medical expense date cannot be in the future.";
+    }
+    if (!input.invoiceNumber?.trim()) {
+      errors.reqMedInvoice = "Invoice or receipt reference number is required.";
+    }
+    const amt = typeof input.amountETB === "number" ? input.amountETB : Number(input.amountETB);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      errors.reqMedAmount = "Please enter a valid reimbursement amount greater than 0 ETB.";
+    }
+  }
+
+  if (input.requestType === "training_request") {
+    if (!input.courseTitle?.trim()) {
+      errors.reqCourseTitle = "Course or program title is required.";
+    }
+    if (input.estimatedCostETB !== undefined && input.estimatedCostETB !== "") {
+      const cost = Number(input.estimatedCostETB);
+      if (!Number.isFinite(cost) || cost < 0) {
+        errors.reqTrainingCost = "Estimated cost must be a valid non-negative amount.";
+      }
+    }
+  }
+
+  return buildValidationResult(errors);
+}
+
+export function validateEmergencyContactForm(input: {
+  fullName: string;
+  relationship: string;
+  phoneNumber: string;
+  altPhoneNumber?: string;
+}): ValidationResult {
+  const errors: Record<string, string> = {};
+  if (!input.fullName.trim() || input.fullName.trim().length < 2) {
+    errors.ecFullName = "Emergency contact full name is required.";
+  }
+  if (!input.relationship.trim()) {
+    errors.ecRelationship = "Please specify the relationship.";
+  }
+  if (!input.phoneNumber.trim() || !isValidPhone(input.phoneNumber)) {
+    errors.ecPhone = "Please enter a valid phone number (9–15 digits).";
+  }
+  if (input.altPhoneNumber && input.altPhoneNumber.trim() && !isValidPhone(input.altPhoneNumber)) {
+    errors.ecAltPhone = "Please enter a valid alternative phone number (9–15 digits).";
+  }
+  return buildValidationResult(errors);
+}
+
+export function validateTrainingRecordForm(input: {
+  employeeId: string;
+  courseTitle: string;
+  provider: string;
+  startDate: string;
+  endDate: string;
+  durationHours: string | number;
+}): ValidationResult {
+  const errors: Record<string, string> = {};
+  if (!input.employeeId.trim()) {
+    errors.trEmployeeId = "Please select an employee.";
+  }
+  if (!input.courseTitle.trim() || input.courseTitle.trim().length < 3) {
+    errors.trCourseTitle = "Course title must be at least 3 characters.";
+  }
+  if (!input.provider.trim()) {
+    errors.trProvider = "Training provider is required.";
+  }
+  if (!input.startDate || !isValidDateString(input.startDate)) {
+    errors.trStartDate = "Valid start date is required.";
+  }
+  if (!input.endDate || !isValidDateString(input.endDate)) {
+    errors.trEndDate = "Valid end date is required.";
+  } else if (input.startDate && input.endDate < input.startDate) {
+    errors.trEndDate = "End date cannot be earlier than start date.";
+  }
+  const hrs = Number(input.durationHours);
+  if (!Number.isFinite(hrs) || hrs <= 0) {
+    errors.trHours = "Duration hours must be greater than 0.";
+  }
+  return buildValidationResult(errors);
+}
+
+export function validatePerformanceEvaluationForm(input: {
+  employeeId: string;
+  reviewPeriod: string;
+  evaluationDate: string;
+  reviewerName: string;
+  overallScore: string | number;
+  maxScore: string | number;
+  keyStrengths: string;
+}): ValidationResult {
+  const errors: Record<string, string> = {};
+  if (!input.employeeId.trim()) {
+    errors.evEmployeeId = "Please select an employee.";
+  }
+  if (!input.reviewPeriod.trim()) {
+    errors.evPeriod = "Review period is required.";
+  }
+  if (!input.evaluationDate || !isValidDateString(input.evaluationDate)) {
+    errors.evDate = "Valid evaluation date is required.";
+  }
+  if (!input.reviewerName.trim()) {
+    errors.evReviewer = "Reviewer name is required.";
+  }
+  const score = Number(input.overallScore);
+  const max = Number(input.maxScore);
+  if (!Number.isFinite(score) || score < 0) {
+    errors.evScore = "Overall score must be 0 or greater.";
+  } else if (Number.isFinite(max) && max > 0 && score > max) {
+    errors.evScore = `Overall score cannot exceed maximum score (${max}).`;
+  }
+  if (!input.keyStrengths.trim()) {
+    errors.evStrengths = "Please enter key strengths or evaluation summary.";
+  }
   return buildValidationResult(errors);
 }
 
@@ -1370,4 +1565,87 @@ export function validateAnnouncementForm(input: {
   }
   return buildValidationResult(errors);
 }
+
+// ======================================================
+// Salary Adjustment Validators & Calculators
+// ======================================================
+
+export const VALID_SALARY_ADJUSTMENT_TYPES = [
+  "Annual Increment",
+  "Promotion Adjustment",
+  "Market Adjustment",
+  "Allowance Revision",
+  "Merit Increase",
+  "Correction",
+  "Other",
+] as const;
+
+export function computeSalaryAdjustmentDelta(
+  currentBasicSalary: number,
+  proposedBasicSalary: number
+): {
+  salaryDifference: number;
+  percentageChange: number | null;
+} {
+  const safeCurrent = Number.isFinite(currentBasicSalary) ? currentBasicSalary : 0;
+  const safeProposed = Number.isFinite(proposedBasicSalary) ? proposedBasicSalary : 0;
+  const salaryDifference = Math.round((safeProposed - safeCurrent) * 100) / 100;
+  const percentageChange =
+    safeCurrent > 0
+      ? Math.round(((safeProposed - safeCurrent) / safeCurrent) * 10000) / 100
+      : null;
+  return { salaryDifference, percentageChange };
+}
+
+export function validateSalaryAdjustmentForm(input: {
+  employeeId: string;
+  adjustmentType: string;
+  currentBasicSalary: number;
+  proposedBasicSalary: string | number;
+  effectiveDate: string;
+  reason: string;
+}): ValidationResult {
+  const errors: Record<string, string> = {};
+
+  if (!input.employeeId || !input.employeeId.trim()) {
+    errors.adjEmployeeId = "Please select an employee for the salary adjustment.";
+  }
+
+  if (
+    !input.adjustmentType ||
+    !VALID_SALARY_ADJUSTMENT_TYPES.includes(input.adjustmentType as any)
+  ) {
+    errors.adjType = "Please select a valid adjustment category.";
+  }
+
+  const proposedNum =
+    typeof input.proposedBasicSalary === "number"
+      ? input.proposedBasicSalary
+      : Number(input.proposedBasicSalary);
+
+  if (
+    input.proposedBasicSalary === "" ||
+    input.proposedBasicSalary === null ||
+    input.proposedBasicSalary === undefined ||
+    !Number.isFinite(proposedNum)
+  ) {
+    errors.adjProposedSalary = "Proposed new basic salary must be a valid numeric amount.";
+  } else if (proposedNum <= 0) {
+    errors.adjProposedSalary = "Proposed new basic salary must be greater than 0 ETB.";
+  } else if (proposedNum === input.currentBasicSalary) {
+    errors.adjProposedSalary =
+      "Proposed new basic salary must differ from the employee's current basic salary.";
+  }
+
+  if (!input.effectiveDate || !isValidDateString(input.effectiveDate)) {
+    errors.adjEffectiveDate = "Please enter a valid effective date (YYYY-MM-DD).";
+  }
+
+  if (!input.reason || input.reason.trim().length < 3) {
+    errors.adjReason = "Please provide an adjustment justification (at least 3 characters).";
+  }
+
+  return buildValidationResult(errors);
+}
+
 

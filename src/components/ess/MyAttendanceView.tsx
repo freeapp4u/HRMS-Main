@@ -28,6 +28,7 @@ interface MyAttendanceViewProps {
   permissions?: ModulePermission;
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
+  cloudHydrating?: boolean;
   onSubmitHRRequest: (req: HRRequest) => Promise<boolean> | boolean;
   onSubTabChange?: (subTab: string) => void;
 }
@@ -49,6 +50,7 @@ export default function MyAttendanceView({
   permissions,
   initialSubTab,
   requestedEmployeeId,
+  cloudHydrating = false,
   onSubmitHRRequest,
   onSubTabChange,
 }: MyAttendanceViewProps) {
@@ -88,6 +90,12 @@ export default function MyAttendanceView({
   const todayIso = new Date().toISOString().split("T")[0];
   const [selectedDate, setSelectedDate] = useState(todayIso);
   const [selectedMonth, setSelectedMonth] = useState(todayIso.substring(0, 7));
+  const [historyFilter, setHistoryFilter] = useState<"all" | "late" | "absent" | "overtime">("all");
+
+  const getOvertimeHours = (r: AttendanceRecord) =>
+    r.overtimeHours !== undefined
+      ? r.overtimeHours
+      : Math.max(0, Math.round(((r.workingHours || 0) - 8) * 100) / 100);
 
   // Correction Form
   const [corrDate, setCorrDate] = useState(todayIso);
@@ -105,6 +113,13 @@ export default function MyAttendanceView({
       .sort((a, b) => b.date.localeCompare(a.date));
   }, [attendance, myEmployee]);
 
+  const filteredHistoryRecords = useMemo(() => {
+    if (historyFilter === "late") return myRecords.filter((r) => r.status === "Late" || r.lateStatus === "Yes");
+    if (historyFilter === "absent") return myRecords.filter((r) => r.status === "Absent");
+    if (historyFilter === "overtime") return myRecords.filter((r) => getOvertimeHours(r) > 0);
+    return myRecords;
+  }, [myRecords, historyFilter]);
+
   const dailyRecord = useMemo(
     () => myRecords.find((r) => r.date === selectedDate),
     [myRecords, selectedDate]
@@ -117,12 +132,21 @@ export default function MyAttendanceView({
 
   const monthlySummary = useMemo(() => {
     const present = monthlyRecords.filter((r) => r.status === "Present").length;
-    const late = monthlyRecords.filter((r) => r.status === "Late").length;
+    const late = monthlyRecords.filter((r) => r.status === "Late" || r.lateStatus === "Yes").length;
     const halfDay = monthlyRecords.filter((r) => r.status === "Half Day").length;
     const absent = monthlyRecords.filter((r) => r.status === "Absent").length;
     const onLeave = monthlyRecords.filter((r) => r.status === "On Leave").length;
     const totalHours = monthlyRecords.reduce((s, r) => s + (r.workingHours || 0), 0);
-    return { present, late, halfDay, absent, onLeave, totalHours: Math.round(totalHours * 100) / 100 };
+    const overtimeHours = monthlyRecords.reduce((s, r) => s + getOvertimeHours(r), 0);
+    return {
+      present,
+      late,
+      halfDay,
+      absent,
+      onLeave,
+      totalHours: Math.round(totalHours * 100) / 100,
+      overtimeHours: Math.round(overtimeHours * 100) / 100,
+    };
   }, [monthlyRecords]);
 
   const myCorrectionRequests = useMemo(() => {
@@ -248,11 +272,16 @@ export default function MyAttendanceView({
 
   return (
     <div className="space-y-6">
+      {cloudHydrating && (
+        <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl px-4 py-2 text-xs font-semibold">
+          Loading your attendance records from cloud...
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
         <div>
           <h1 className="text-lg font-extrabold text-slate-800">My Attendance</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            View your daily check-in/out logs, monthly summaries, and submit attendance correction requests ({myEmployee.employeeId}).
+            View your daily check-in/out logs, late &amp; absence records, overtime, and submit attendance correction requests ({myEmployee.employeeId}).
           </p>
         </div>
         {canExport && (
@@ -332,7 +361,7 @@ export default function MyAttendanceView({
             />
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
             <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-center">
               <span className="text-[10px] font-bold uppercase text-emerald-700">Present</span>
               <p className="text-xl font-black text-emerald-800 mt-1">{monthlySummary.present}</p>
@@ -356,6 +385,10 @@ export default function MyAttendanceView({
             <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-center">
               <span className="text-[10px] font-bold uppercase text-slate-600">Total Hours</span>
               <p className="text-xl font-black text-primary-custom mt-1">{monthlySummary.totalHours}</p>
+            </div>
+            <div className="p-3 rounded-lg bg-purple-50 border border-purple-200 text-center">
+              <span className="text-[10px] font-bold uppercase text-purple-700">Overtime Hrs</span>
+              <p className="text-xl font-black text-purple-800 mt-1">{monthlySummary.overtimeHours}</p>
             </div>
           </div>
 
@@ -399,8 +432,31 @@ export default function MyAttendanceView({
       {/* 3. Attendance History */}
       {activeSubTab === "history" && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-extrabold text-slate-800">Complete Attendance History ({myRecords.length})</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <h2 className="text-sm font-extrabold text-slate-800">
+              Complete Attendance History ({filteredHistoryRecords.length})
+            </h2>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: "all", label: `All Logs (${myRecords.length})` },
+                { id: "late", label: `Late Arrivals (${myRecords.filter(r => r.status === "Late" || r.lateStatus === "Yes").length})` },
+                { id: "absent", label: `Absences (${myRecords.filter(r => r.status === "Absent").length})` },
+                { id: "overtime", label: `Overtime (${myRecords.filter(r => getOvertimeHours(r) > 0).length})` },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setHistoryFilter(f.id as any)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                    historyFilter === f.id
+                      ? "bg-primary-custom text-white border-primary-custom"
+                      : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="border rounded-lg overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
@@ -411,25 +467,27 @@ export default function MyAttendanceView({
                   <th className="px-4 py-2.5">Check-In</th>
                   <th className="px-4 py-2.5">Check-Out</th>
                   <th className="px-4 py-2.5 text-right">Hours</th>
+                  <th className="px-4 py-2.5 text-right">Overtime</th>
                   <th className="px-4 py-2.5">Late</th>
                   <th className="px-4 py-2.5">Remarks</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {myRecords.length === 0 ? (
+                {filteredHistoryRecords.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-8 text-slate-400">
-                      No attendance history available.
+                    <td colSpan={8} className="text-center py-8 text-slate-400">
+                      No attendance records match this filter.
                     </td>
                   </tr>
                 ) : (
-                  myRecords.map((r) => (
+                  filteredHistoryRecords.map((r) => (
                     <tr key={r.id} className="hover:bg-slate-50">
                       <td className="px-4 py-2.5 font-bold text-slate-800">{r.date}</td>
                       <td className="px-4 py-2.5 font-semibold">{r.status}</td>
                       <td className="px-4 py-2.5">{r.checkInTime || "-"}</td>
                       <td className="px-4 py-2.5">{r.checkOutTime || "-"}</td>
                       <td className="px-4 py-2.5 text-right font-bold">{r.workingHours}</td>
+                      <td className="px-4 py-2.5 text-right font-bold text-purple-700">{getOvertimeHours(r)} hrs</td>
                       <td className="px-4 py-2.5">{r.lateStatus}</td>
                       <td className="px-4 py-2.5 text-slate-500">{r.remarks || "-"}</td>
                     </tr>

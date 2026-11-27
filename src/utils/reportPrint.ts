@@ -121,7 +121,7 @@ export async function printStructuredReport(
   const effectiveLogoSrc = getCompanyLogoUrl(companyConfig);
   const generatedAt = payload.generatedAt || formatReportDateTime();
 
-  const orientation = payload.payslipData
+  const orientation = payload.payslipData || payload.approvedSalaryData
     ? "portrait"
     : resolveReportOrientation(payload.orientation, payload.columns.length);
 
@@ -263,6 +263,60 @@ export async function printStructuredReport(
           <div>Employer Pension (11%): <strong>${escapeHtml(ps.employerPension.toLocaleString())} ${currency}</strong></div>
           <div style="font-style: italic; opacity: 0.85; margin-top: 2px;">Calculated per Ethiopian statutory rules</div>
         </div>
+      </div>
+    `;
+  } else if (payload.approvedSalaryData) {
+    const rec = payload.approvedSalaryData;
+    const currency = escapeHtml(rec.currency || "ETB");
+    const rows = [
+      { name: "Approved Official Basic Salary", amount: rec.basicSalary },
+      ...rec.allowances,
+    ];
+    bodyHtml = `
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; margin-bottom: 16px;">
+        <div>
+          <div style="font-size: 9px; font-weight: 700; color: #64748b; text-transform: uppercase;">Employee ID &amp; Name</div>
+          <div style="font-size: 12px; font-weight: 800; color: #0f172a; margin-top: 2px;">${escapeHtml(rec.employeeName)} (${escapeHtml(rec.employeeId)})</div>
+          <div style="font-size: 10px; color: #475569;">${escapeHtml(rec.position)} • ${escapeHtml(rec.adjustmentType)}</div>
+          <div style="font-size: 9.5px; color: #64748b; margin-top: 2px;">Approved: ${escapeHtml(rec.approvalDate || "-")} • Applied: ${escapeHtml(rec.processingDate || "-")}</div>
+        </div>
+        <div>
+          <div style="font-size: 9px; font-weight: 700; color: #64748b; text-transform: uppercase;">Department &amp; Effective Status</div>
+          <div style="font-size: 12px; font-weight: 800; color: #0f172a; margin-top: 2px;">${escapeHtml(rec.department)}</div>
+          <div style="font-size: 10px; font-weight: 700; color: ${escapeHtml(primaryColor)};">Effective Date: ${escapeHtml(rec.effectiveDate)} • ${escapeHtml(rec.approvalStatus)} (${escapeHtml(rec.applicationStatus)})</div>
+          <div style="font-size: 9.5px; color: #64748b; margin-top: 2px;">Authorized Approver: ${escapeHtml(rec.approvedBy || "-")}</div>
+        </div>
+      </div>
+
+      <table style="width: 100%; border-collapse: collapse; font-size: 10.5px; margin-bottom: 16px;">
+        <thead>
+          <tr style="background: ${escapeHtml(primaryColor)}; color: #ffffff;">
+            <th style="padding: 7px 9px; text-align: left; border: 1px solid #cbd5e1;">Approved Official Salary Structure Component</th>
+            <th style="padding: 7px 9px; text-align: right; border: 1px solid #cbd5e1;">Amount (${currency})</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map(
+              (r) => `
+            <tr>
+              <td style="padding: 6.5px 9px; border: 1px solid #e2e8f0;">${escapeHtml(r.name)}</td>
+              <td style="padding: 6.5px 9px; border: 1px solid #e2e8f0; text-align: right; font-weight: 700;">${escapeHtml(r.amount.toLocaleString())} ${currency}</td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+        <tfoot>
+          <tr style="background: #ecfdf5; font-weight: 800;">
+            <td style="padding: 7px 9px; border: 1px solid #cbd5e1;">Total Configured Gross Salary (Before Payroll Deductions)</td>
+            <td style="padding: 7px 9px; border: 1px solid #cbd5e1; text-align: right;">${escapeHtml(rec.totalConfiguredGross.toLocaleString())} ${currency}</td>
+          </tr>
+        </tfoot>
+      </table>
+
+      <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 11px 14px; color: #78350f; font-size: 10px; line-height: 1.5;">
+        <div style="font-weight: 800; color: #92400e; text-transform: uppercase; font-size: 9px; margin-bottom: 3px;">Statutory Payroll Processing Notice</div>
+        <div>${escapeHtml(rec.noticeText)}</div>
       </div>
     `;
   } else {

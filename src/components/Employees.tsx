@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from "react";
-import { Employee, Department, User, FamilyMember, ModulePermission, CompanyConfig, RolePermissions, DriveAssociation } from "../types";
-import { getDepartmentHeadManagedDeptIds, resolveOwnEmployeeRecord, UNAUTHORIZED_EMPLOYEE_RECORD_MSG } from "../utils/rbacUtils";
+import React, { useState, useEffect, useMemo } from "react";
+import { Employee, Department, User, FamilyMember, ModulePermission, CompanyConfig, RolePermissions, DriveAssociation, EducationRecord, EmergencyContact, EmploymentHistoryItem } from "../types";
+import { uploadFileToStorage } from "../firebase";
+import { getDepartmentHeadManagedDeptIds, isAccountantLimitedEmployeeView, resolveOwnEmployeeRecord, UNAUTHORIZED_EMPLOYEE_RECORD_MSG } from "../utils/rbacUtils";
+import { normalizeEmail } from "../utils/employeeLinkingService";
 import { formatReportDateTime, ReportExportPayload } from "../utils/reportBranding";
 import ReportPrintButton from "./reports/ReportPrintButton";
 import ReportPDFExportButton from "./reports/ReportPDFExportButton";
@@ -75,6 +77,7 @@ export default function Employees({
   initialSubTab,
   onSubTabChange,
   permissions,
+  rolePermissions,
   driveAssociations,
   onAddEmployee,
   onAddEmployeesBulk,
@@ -87,9 +90,12 @@ export default function Employees({
   const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor";
   const canDelete = permissions ? permissions.actions.delete : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer");
   const canExport = permissions ? permissions.actions.export : true;
+  const canPrint = permissions ? permissions.actions.print : canExport;
+  const limitedView = isAccountantLimitedEmployeeView(currentUser, permissions);
+  const canSeeMedicalDependents = !limitedView || Boolean(rolePermissions?.modulePermissions?.medical?.actions?.view);
+  const canSeeLinkedDocuments = !limitedView || Boolean(rolePermissions?.modulePermissions?.documents?.actions?.view);
   const canUseEnrollmentSub = permissions ? permissions.submenus.enrollment !== false : canCreate;
   const canUseBulkImportSub = permissions ? permissions.submenus.bulk_import !== false : canCreate;
-
   const isEmployeeRole = currentUser?.role === "Employee";
   const isDeptHead = currentUser?.role === "Department Head";
   const effectiveScope = isEmployeeRole ? "own" : (permissions?.dataScope || (isDeptHead ? "team" : "all"));
@@ -172,6 +178,12 @@ export default function Employees({
   const [hireDate, setHireDate] = useState("");
   const [empStatus, setEmpStatus] = useState<"Active" | "Inactive">("Active");
   const [category, setCategory] = useState("");
+  const [photoUrl, setPhotoUrl] = useState("");
+  const [photoUploading, setPhotoUploading] = useState(false);
+  const [reportingManager, setReportingManager] = useState("");
+  const [educationList, setEducationList] = useState<EducationRecord[]>([]);
+  const [emergencyList, setEmergencyList] = useState<EmergencyContact[]>([]);
+  const [historyList, setHistoryList] = useState<EmploymentHistoryItem[]>([]);
 
   const { showSuccess, showError, showWarning } = useToast();
   const [formError, setFormError] = useState("");
@@ -217,6 +229,11 @@ export default function Employees({
     setHireDate(new Date().toISOString().split("T")[0]);
     setEmpStatus("Active");
     setCategory("");
+    setPhotoUrl("");
+    setReportingManager("");
+    setEducationList([]);
+    setEmergencyList([]);
+    setHistoryList([]);
     setFormError("");
     setFormSuccess("");
     setFieldErrors({});
@@ -280,16 +297,50 @@ export default function Employees({
     setHireDate(emp.hireDate);
     setEmpStatus(emp.status);
     setCategory(emp.category || "");
+    setPhotoUrl(emp.photoUrl || "");
+    setReportingManager(emp.reportingManager || "");
+    setEducationList(emp.education ? [...emp.education] : []);
+    setEmergencyList(emp.emergencyContacts ? [...emp.emergencyContacts] : []);
+    setHistoryList(emp.employmentHistory ? [...emp.employmentHistory] : []);
     setFormError("");
     setFormSuccess("");
     setFieldErrors({});
     setEditModalOpen(true);
   };
 
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      showError("Please select an image file (PNG, JPG, WebP) for the employee photograph.");
+      return;
+    }
+    setPhotoUploading(true);
+    try {
+      const targetId = (employeeId || selectedEmployee?.employeeId || `EMP_${Date.now()}`).trim().toUpperCase();
+      const uploaded = await uploadFileToStorage(`employee_photos/${targetId}`, file);
+      setPhotoUrl(uploaded.url);
+      showSuccess("Employee photograph uploaded successfully.");
+    } catch (err: any) {
+      showError(err?.message || "Failed to upload employee photograph.");
+    } finally {
+      setPhotoUploading(false);
+      e.target.value = "";
+    }
+  };
+
   const handleOpenView = (emp: Employee) => {
     if (!isEmpInScope(emp)) {
       showError(UNAUTHORIZED_EMPLOYEE_RECORD_MSG);
       return;
+    }
+    if (currentUser?.role === "Accountant") {
+      onLogAction(
+        "Employee",
+        "View Employee Profile",
+        emp.employeeId,
+        `Accountant viewed employee profile for ${emp.fullName} (${emp.employeeId})${limitedView ? " [Limited Work Profile]" : ""}`
+      );
     }
     setSelectedEmployee(emp);
     setDetailModalOpen(true);
@@ -342,7 +393,8 @@ export default function Employees({
       fullName: `${firstName.trim()} ${middleName.trim() ? middleName.trim() + " " : ""}${lastName.trim()}`,
       gender,
       dob,
-      email: email.trim().toLowerCase(),
+      email: normalizeEmail(email),
+      emailLower: normalizeEmail(email),
       phoneNumber: phoneNumber.trim(),
       altPhoneNumber: altPhoneNumber.trim(),
       address: address.trim(),
@@ -352,6 +404,12 @@ export default function Employees({
       hireDate,
       status: empStatus,
       category: category.trim(),
+      photoUrl: photoUrl.trim() || undefined,
+      reportingManager: reportingManager.trim() || undefined,
+      education: educationList.filter(ed => ed.qualification.trim() || ed.institution.trim()),
+      emergencyContacts: emergencyList.filter(ec => ec.fullName.trim() || ec.phoneNumber.trim()),
+      employmentHistory: historyList.filter(eh => eh.title.trim() || eh.departmentOrOrganization.trim()),
+      uid: null,
       createdDate: new Date().toISOString().replace("T", " ").substring(0, 19),
       createdBy: currentUser?.email || "system@ethiopianre.com",
       updatedDate: new Date().toISOString().replace("T", " ").substring(0, 19),
@@ -427,7 +485,8 @@ export default function Employees({
       fullName: `${firstName.trim()} ${middleName.trim() ? middleName.trim() + " " : ""}${lastName.trim()}`,
       gender,
       dob,
-      email: email.trim().toLowerCase(),
+      email: normalizeEmail(email),
+      emailLower: normalizeEmail(email),
       phoneNumber: phoneNumber.trim(),
       altPhoneNumber: altPhoneNumber.trim(),
       address: address.trim(),
@@ -437,6 +496,11 @@ export default function Employees({
       hireDate,
       status: empStatus,
       category: category.trim(),
+      photoUrl: photoUrl.trim() || undefined,
+      reportingManager: reportingManager.trim() || undefined,
+      education: educationList.filter(ed => ed.qualification.trim() || ed.institution.trim()),
+      emergencyContacts: emergencyList.filter(ec => ec.fullName.trim() || ec.phoneNumber.trim()),
+      employmentHistory: historyList.filter(eh => eh.title.trim() || eh.departmentOrOrganization.trim()),
       updatedDate: new Date().toISOString().replace("T", " ").substring(0, 19),
       updatedBy: currentUser?.email || "system@ethiopianre.com"
     };
@@ -664,7 +728,8 @@ export default function Employees({
             fullName: fullNameVal,
             gender: genderVal,
             dob: dobInput,
-            email: emailInput,
+            email: normalizeEmail(emailInput),
+            emailLower: normalizeEmail(emailInput),
             phoneNumber: phoneInput,
             address: "Addis Ababa, Ethiopia",
             departmentId: matchedDeptId,
@@ -794,7 +859,7 @@ export default function Employees({
         { header: "Position" },
         { header: "Type", align: "center" },
         { header: "Hire Date" },
-        { header: "Phone" },
+        { header: limitedView ? "Work Email" : "Phone" },
         { header: "Status", align: "center" }
       ],
       rows: filteredEmployees.map(e => {
@@ -806,7 +871,7 @@ export default function Employees({
           e.position || "-",
           e.employmentType,
           e.hireDate,
-          e.phoneNumber || "-",
+          limitedView ? (e.email || "-") : (e.phoneNumber || "-"),
           e.status
         ];
       }),
@@ -826,12 +891,19 @@ export default function Employees({
 
   const handleExportCSV = () => {
     let csvContent = "data:text/csv;charset=utf-8,";
-    csvContent += "Employee ID,Full Name,Gender,Department,Position,Employment Type,Status,Email,Phone,Hire Date\r\n";
-    
-    filteredEmployees.forEach(e => {
-      const deptName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
-      csvContent += `"${e.employeeId}","${e.fullName}","${e.gender}","${deptName}","${e.position}","${e.employmentType}","${e.status}","${e.email}","${e.phoneNumber}","${e.hireDate}"\r\n`;
-    });
+    if (limitedView) {
+      csvContent += "Employee ID,Full Name,Gender,Department,Position,Employment Type,Status,Email,Hire Date\r\n";
+      filteredEmployees.forEach(e => {
+        const deptName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
+        csvContent += `"${e.employeeId}","${e.fullName}","${e.gender}","${deptName}","${e.position}","${e.employmentType}","${e.status}","${e.email}","${e.hireDate}"\r\n`;
+      });
+    } else {
+      csvContent += "Employee ID,Full Name,Gender,Department,Position,Employment Type,Status,Email,Phone,Hire Date\r\n";
+      filteredEmployees.forEach(e => {
+        const deptName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
+        csvContent += `"${e.employeeId}","${e.fullName}","${e.gender}","${deptName}","${e.position}","${e.employmentType}","${e.status}","${e.email}","${e.phoneNumber}","${e.hireDate}"\r\n`;
+      });
+    }
 
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
@@ -840,6 +912,14 @@ export default function Employees({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    if (currentUser?.role === "Accountant") {
+      onLogAction(
+        "Employee",
+        "Export Employee Directory",
+        `${filteredEmployees.length} Records`,
+        `Accountant exported Employee Directory CSV (${filteredEmployees.length} records)`
+      );
+    }
   };
 
   if (currentUser?.role === "Employee") {
@@ -976,12 +1056,12 @@ export default function Employees({
 
   return (
     <div className="space-y-6">
-      {/* Header and Add Button */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
-          <h2 className="text-xl font-extrabold text-slate-800 tracking-tight">Employee Directory</h2>
-          <p className="text-xs text-slate-500 mt-1">Manage, search, and register operational personnel folders.</p>
-        </div>
+          {/* Header and Add Button */}
+          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+            <div>
+              <h2 className="text-xl font-extrabold text-slate-800 tracking-tight">Employee Directory</h2>
+              <p className="text-xs text-slate-500 mt-1">Manage, search, and register operational personnel folders.</p>
+            </div>
         <div className="flex items-center gap-2 w-full sm:w-auto">
           {canCreate && canUseBulkImportSub && (
             <button
@@ -997,17 +1077,29 @@ export default function Employees({
               <span>Import CSV</span>
             </button>
           )}
+          {canPrint && (
+            <ReportPrintButton
+              printData={buildEmployeeReportPayload}
+              companyConfig={companyConfig}
+              id="btn-print-employees"
+              onPrint={() => {
+                if (currentUser?.role === "Accountant") {
+                  onLogAction("Employee", "Print Employee Directory", `${filteredEmployees.length} Records`, "Accountant printed Employee Directory report");
+                }
+              }}
+            />
+          )}
           {canExport && (
             <>
-              <ReportPrintButton
-                printData={buildEmployeeReportPayload}
-                companyConfig={companyConfig}
-                id="btn-print-employees"
-              />
               <ReportPDFExportButton
                 reportData={buildEmployeeReportPayload}
                 companyConfig={companyConfig}
                 id="btn-pdf-employees"
+                onExport={() => {
+                  if (currentUser?.role === "Accountant") {
+                    onLogAction("Employee", "Export Employee PDF", `${filteredEmployees.length} Records`, "Accountant exported Employee Directory PDF");
+                  }
+                }}
               />
               <button
                 onClick={handleExportCSV}
@@ -1104,7 +1196,7 @@ export default function Employees({
                 <th className="px-6 py-3">Department</th>
                 <th className="px-6 py-3">Job Title / Position</th>
                 <th className="px-6 py-3">Type</th>
-                <th className="px-6 py-3">Phone</th>
+                <th className="px-6 py-3">{limitedView ? "Work Email" : "Phone"}</th>
                 <th className="px-6 py-3 text-center">Status</th>
                 <th className="px-6 py-3 text-right">Actions</th>
               </tr>
@@ -1130,7 +1222,7 @@ export default function Employees({
                           {emp.employmentType}
                         </span>
                       </td>
-                      <td className="px-6 py-3.5 text-slate-500 font-medium">{emp.phoneNumber}</td>
+                      <td className="px-6 py-3.5 text-slate-500 font-medium">{limitedView ? (emp.email || "-") : emp.phoneNumber}</td>
                       <td className="px-6 py-3.5 text-center">
                         <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
                           emp.status === "Active" 
@@ -1448,6 +1540,105 @@ export default function Employees({
                     />
                   </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">Reporting Manager</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Director of Underwriting"
+                      value={reportingManager}
+                      onChange={(e) => setReportingManager(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-lg text-xs ring-primary-custom"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">Employee Photograph</label>
+                    <div className="flex gap-2">
+                      <input
+                        type="url"
+                        placeholder="Photo URL or upload"
+                        value={photoUrl}
+                        onChange={(e) => setPhotoUrl(e.target.value)}
+                        className="flex-1 px-3 py-2 border rounded-lg text-xs"
+                      />
+                      <label className="px-3 py-2 bg-slate-100 hover:bg-slate-200 border rounded-lg text-xs font-bold cursor-pointer inline-flex items-center gap-1 shrink-0">
+                        <Upload className="h-3.5 w-3.5 text-primary-custom" />
+                        <span>{photoUploading ? "..." : "Upload"}</span>
+                        <input type="file" accept="image/*" onChange={handlePhotoUpload} disabled={photoUploading} className="hidden" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Grid 4: Qualifications, Emergency Contacts & History */}
+              <div className="space-y-3">
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">4. Qualifications, Emergency Contacts &amp; Career History</p>
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Educational Qualifications ({educationList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setEducationList(p => [...p, { id: `EDU_${Date.now()}`, qualification: "", fieldOfStudy: "", institution: "", graduationYear: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add Education
+                    </button>
+                  </div>
+                  {educationList.map((ed, idx) => (
+                    <div key={ed.id} className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-center">
+                      <input type="text" placeholder="Degree / Diploma" value={ed.qualification} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, qualification: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Field of Study" value={ed.fieldOfStudy} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, fieldOfStudy: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Institution" value={ed.institution} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, institution: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Year" value={ed.graduationYear} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, graduationYear: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setEducationList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Emergency Contacts ({emergencyList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setEmergencyList(p => [...p, { id: `EC_${Date.now()}`, fullName: "", relationship: "", phoneNumber: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add Emergency Contact
+                    </button>
+                  </div>
+                  {emergencyList.map((ec, idx) => (
+                    <div key={ec.id} className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
+                      <input type="text" placeholder="Contact Name" value={ec.fullName} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, fullName: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Relationship" value={ec.relationship} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, relationship: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Phone Number" value={ec.phoneNumber} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, phoneNumber: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setEmergencyList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Employment History ({historyList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setHistoryList(p => [...p, { id: `EH_${Date.now()}`, title: "", departmentOrOrganization: "", startDate: "", endDate: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add History Entry
+                    </button>
+                  </div>
+                  {historyList.map((eh, idx) => (
+                    <div key={eh.id} className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-center">
+                      <input type="text" placeholder="Role / Title" value={eh.title} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, title: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Dept / Org" value={eh.departmentOrOrganization} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, departmentOrOrganization: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="date" value={eh.startDate} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, startDate: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="date" value={eh.endDate || ""} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, endDate: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setHistoryList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-4 border-t">
@@ -1706,6 +1897,105 @@ export default function Employees({
                     </select>
                   </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">Reporting Manager</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Director of Underwriting"
+                      value={reportingManager}
+                      onChange={(e) => setReportingManager(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-lg text-xs ring-primary-custom"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">Employee Photograph</label>
+                    <div className="flex gap-2">
+                      <input
+                        type="url"
+                        placeholder="Photo URL or upload"
+                        value={photoUrl}
+                        onChange={(e) => setPhotoUrl(e.target.value)}
+                        className="flex-1 px-3 py-2 border rounded-lg text-xs"
+                      />
+                      <label className="px-3 py-2 bg-slate-100 hover:bg-slate-200 border rounded-lg text-xs font-bold cursor-pointer inline-flex items-center gap-1 shrink-0">
+                        <Upload className="h-3.5 w-3.5 text-primary-custom" />
+                        <span>{photoUploading ? "..." : "Upload"}</span>
+                        <input type="file" accept="image/*" onChange={handlePhotoUpload} disabled={photoUploading} className="hidden" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4 */}
+              <div className="space-y-3">
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">4. Qualifications, Emergency Contacts &amp; Career History</p>
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Educational Qualifications ({educationList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setEducationList(p => [...p, { id: `EDU_${Date.now()}`, qualification: "", fieldOfStudy: "", institution: "", graduationYear: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add Education
+                    </button>
+                  </div>
+                  {educationList.map((ed, idx) => (
+                    <div key={ed.id} className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-center">
+                      <input type="text" placeholder="Degree / Diploma" value={ed.qualification} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, qualification: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Field of Study" value={ed.fieldOfStudy} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, fieldOfStudy: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Institution" value={ed.institution} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, institution: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Year" value={ed.graduationYear} onChange={(e) => setEducationList(p => p.map((x, i) => i === idx ? { ...x, graduationYear: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setEducationList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Emergency Contacts ({emergencyList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setEmergencyList(p => [...p, { id: `EC_${Date.now()}`, fullName: "", relationship: "", phoneNumber: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add Emergency Contact
+                    </button>
+                  </div>
+                  {emergencyList.map((ec, idx) => (
+                    <div key={ec.id} className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
+                      <input type="text" placeholder="Contact Name" value={ec.fullName} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, fullName: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Relationship" value={ec.relationship} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, relationship: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Phone Number" value={ec.phoneNumber} onChange={(e) => setEmergencyList(p => p.map((x, i) => i === idx ? { ...x, phoneNumber: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setEmergencyList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2 bg-slate-50 p-3 rounded-lg border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">Employment History ({historyList.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setHistoryList(p => [...p, { id: `EH_${Date.now()}`, title: "", departmentOrOrganization: "", startDate: "", endDate: "" }])}
+                      className="text-[11px] font-bold text-primary-custom hover:underline"
+                    >
+                      + Add History Entry
+                    </button>
+                  </div>
+                  {historyList.map((eh, idx) => (
+                    <div key={eh.id} className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-center">
+                      <input type="text" placeholder="Role / Title" value={eh.title} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, title: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="text" placeholder="Dept / Org" value={eh.departmentOrOrganization} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, departmentOrOrganization: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="date" value={eh.startDate} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, startDate: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <input type="date" value={eh.endDate || ""} onChange={(e) => setHistoryList(p => p.map((x, i) => i === idx ? { ...x, endDate: e.target.value } : x))} className="px-2 py-1.5 border rounded text-xs bg-white" />
+                      <button type="button" onClick={() => setHistoryList(p => p.filter((_, i) => i !== idx))} className="text-rose-600 text-[11px] font-bold">Remove</button>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-4 border-t">
@@ -1735,13 +2025,23 @@ export default function Employees({
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             {/* Header banner */}
-            <div className="bg-primary-custom text-white px-6 py-5 border-b flex justify-between items-start">
-              <div>
-                <span className="inline-block text-[9px] font-bold bg-accent-custom text-slate-900 px-2.5 py-0.5 rounded-full uppercase tracking-wider mb-2">
-                  {selectedEmployee.employeeId}
-                </span>
-                <h3 className="font-extrabold text-base tracking-tight leading-none text-white">{selectedEmployee.fullName}</h3>
-                <p className="text-xs text-slate-300 mt-1 font-semibold uppercase">{selectedEmployee.position}</p>
+            <div className="bg-primary-custom text-white px-6 py-5 border-b flex justify-between items-start gap-4">
+              <div className="flex items-center gap-3.5">
+                {selectedEmployee.photoUrl && (
+                  <img
+                    src={selectedEmployee.photoUrl}
+                    alt={selectedEmployee.fullName}
+                    className="h-14 w-14 rounded-full object-cover border-2 border-accent-custom shrink-0"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
+                <div>
+                  <span className="inline-block text-[9px] font-bold bg-accent-custom text-slate-900 px-2.5 py-0.5 rounded-full uppercase tracking-wider mb-2">
+                    {selectedEmployee.employeeId}
+                  </span>
+                  <h3 className="font-extrabold text-base tracking-tight leading-none text-white">{selectedEmployee.fullName}</h3>
+                  <p className="text-xs text-slate-300 mt-1 font-semibold uppercase">{selectedEmployee.position}</p>
+                </div>
               </div>
               <button 
                 onClick={() => setDetailModalOpen(false)} 
@@ -1753,20 +2053,29 @@ export default function Employees({
 
             {/* Profile body details */}
             <div className="p-6 space-y-6">
+              {limitedView && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-[11px] font-semibold text-amber-900 flex items-center gap-2">
+                  <EyeOff className="h-4 w-4 text-amber-600 shrink-0" />
+                  <span>Limited Directory View: Personal HR details (date of birth, residential address, private phones, dependents, and HR document files) are hidden for financial/accounting access.</span>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Side 1: General Info */}
                 <div className="space-y-4">
                   <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Biological Info</p>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Identification</p>
                     <div className="grid grid-cols-2 gap-4 mt-2 text-xs">
                       <div>
                         <span className="text-slate-400 block">Gender</span>
                         <span className="font-bold text-slate-800">{selectedEmployee.gender}</span>
                       </div>
-                      <div>
-                        <span className="text-slate-400 block">Date of Birth</span>
-                        <span className="font-bold text-slate-800">{selectedEmployee.dob}</span>
-                      </div>
+                      {!limitedView && (
+                        <div>
+                          <span className="text-slate-400 block">Date of Birth</span>
+                          <span className="font-bold text-slate-800">{selectedEmployee.dob}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1774,20 +2083,24 @@ export default function Employees({
                     <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Contact Files</p>
                     <div className="space-y-2 mt-2 text-xs">
                       <div>
-                        <span className="text-slate-400 block">Email Address</span>
+                        <span className="text-slate-400 block">Work Email Address</span>
                         <span className="font-bold text-slate-800">{selectedEmployee.email || "N/A"}</span>
                       </div>
-                      <div>
-                        <span className="text-slate-400 block">Phone Numbers</span>
-                        <span className="font-bold text-slate-800">{selectedEmployee.phoneNumber}</span>
-                        {selectedEmployee.altPhoneNumber && (
-                          <span className="text-slate-500 font-medium block">Alt: {selectedEmployee.altPhoneNumber}</span>
-                        )}
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block">Address Coordinates</span>
-                        <span className="font-bold text-slate-800">{selectedEmployee.address}</span>
-                      </div>
+                      {!limitedView && (
+                        <>
+                          <div>
+                            <span className="text-slate-400 block">Phone Numbers</span>
+                            <span className="font-bold text-slate-800">{selectedEmployee.phoneNumber}</span>
+                            {selectedEmployee.altPhoneNumber && (
+                              <span className="text-slate-500 font-medium block">Alt: {selectedEmployee.altPhoneNumber}</span>
+                            )}
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block">Address Coordinates</span>
+                            <span className="font-bold text-slate-800">{selectedEmployee.address}</span>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1813,6 +2126,12 @@ export default function Employees({
                         <span className="text-slate-400 block">Date of Hiring</span>
                         <span className="font-bold text-slate-800">{selectedEmployee.hireDate}</span>
                       </div>
+                      {selectedEmployee.reportingManager && (
+                        <div>
+                          <span className="text-slate-400 block">Reporting Manager</span>
+                          <span className="font-bold text-slate-800">{selectedEmployee.reportingManager}</span>
+                        </div>
+                      )}
                       <div>
                         <span className="text-slate-400 block">Status</span>
                         <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold mt-1 ${
@@ -1826,109 +2145,167 @@ export default function Employees({
                     </div>
                   </div>
 
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Internal Audit Footprint</p>
-                    <div className="grid grid-cols-2 gap-3 mt-2 text-[11px]">
-                      <div>
-                        <span className="text-slate-400 block">Created By</span>
-                        <span className="font-semibold text-slate-600 truncate block">{selectedEmployee.createdBy}</span>
-                        <span className="text-[10px] text-slate-400 block font-medium">{selectedEmployee.createdDate}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block">Last Updated By</span>
-                        <span className="font-semibold text-slate-600 truncate block">{selectedEmployee.updatedBy}</span>
-                        <span className="text-[10px] text-slate-400 block font-medium">{selectedEmployee.updatedDate}</span>
+                  {!limitedView && (
+                    <div>
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Internal Audit Footprint</p>
+                      <div className="grid grid-cols-2 gap-3 mt-2 text-[11px]">
+                        <div>
+                          <span className="text-slate-400 block">Created By</span>
+                          <span className="font-semibold text-slate-600 truncate block">{selectedEmployee.createdBy}</span>
+                          <span className="text-[10px] text-slate-400 block font-medium">{selectedEmployee.createdDate}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block">Last Updated By</span>
+                          <span className="font-semibold text-slate-600 truncate block">{selectedEmployee.updatedBy}</span>
+                          <span className="text-[10px] text-slate-400 block font-medium">{selectedEmployee.updatedDate}</span>
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
+
+                  {!limitedView && ((selectedEmployee.education?.length || 0) > 0 || (selectedEmployee.emergencyContacts?.length || 0) > 0 || (selectedEmployee.employmentHistory?.length || 0) > 0) && (
+                    <div className="pt-4 border-t border-slate-100 col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Education</p>
+                        {(selectedEmployee.education || []).length === 0 ? (
+                          <p className="text-[11px] text-slate-400 italic">None recorded</p>
+                        ) : (
+                          <div className="space-y-1">
+                            {selectedEmployee.education!.map(ed => (
+                              <div key={ed.id} className="p-2 bg-slate-50 rounded border text-[11px]">
+                                <p className="font-bold text-slate-800">{ed.qualification} ({ed.graduationYear})</p>
+                                <p className="text-slate-500">{ed.fieldOfStudy} • {ed.institution}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Emergency Contacts</p>
+                        {(selectedEmployee.emergencyContacts || []).length === 0 ? (
+                          <p className="text-[11px] text-slate-400 italic">None recorded</p>
+                        ) : (
+                          <div className="space-y-1">
+                            {selectedEmployee.emergencyContacts!.map(ec => (
+                              <div key={ec.id} className="p-2 bg-slate-50 rounded border text-[11px]">
+                                <p className="font-bold text-slate-800">{ec.fullName} ({ec.relationship})</p>
+                                <p className="text-slate-500">{ec.phoneNumber}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Employment History</p>
+                        {(selectedEmployee.employmentHistory || []).length === 0 ? (
+                          <p className="text-[11px] text-slate-400 italic">None recorded</p>
+                        ) : (
+                          <div className="space-y-1">
+                            {selectedEmployee.employmentHistory!.map(eh => (
+                              <div key={eh.id} className="p-2 bg-slate-50 rounded border text-[11px]">
+                                <p className="font-bold text-slate-800">{eh.title}</p>
+                                <p className="text-slate-500">{eh.departmentOrOrganization} ({eh.startDate} – {eh.endDate || "Present"})</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Registered Family Members & Medical Benefits */}
-                  <div className="pt-4 border-t border-slate-100 col-span-2">
-                    {(() => {
-                      const empFms = familyMembers.filter(fm => fm.employeeId === selectedEmployee.employeeId);
-                      return (
-                        <>
-                          <div className="flex items-center justify-between mb-2">
-                            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
-                              <Heart className="h-3 w-3 text-rose-500" />
-                              <span>Registered Family Members &amp; Medical Dependents ({empFms.length})</span>
-                            </p>
-                          </div>
-                          {empFms.length === 0 ? (
-                            <p className="text-[11px] text-slate-400 font-medium italic">No family members registered under this employee's medical pool.</p>
-                          ) : (
-                            <div className="space-y-1.5">
-                              {empFms.map(fm => (
-                                <div key={fm.id} className="p-2 bg-slate-50 border border-slate-200/70 rounded-lg flex items-center justify-between text-xs">
-                                  <div>
-                                    <span className="font-bold text-slate-800">{fm.fullName}</span>
-                                    <span className="ml-2 text-[10px] bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded font-medium">{fm.relationship}</span>
-                                    <div className="text-[10px] text-slate-400 mt-0.5">
-                                      {fm.gender} • DOB: {fm.dob} {fm.phoneNumber ? `• Phone: ${fm.phoneNumber}` : ""}
+                  {canSeeMedicalDependents && (
+                    <div className="pt-4 border-t border-slate-100 col-span-2">
+                      {(() => {
+                        const empFms = familyMembers.filter(fm => fm.employeeId === selectedEmployee.employeeId);
+                        return (
+                          <>
+                            <div className="flex items-center justify-between mb-2">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                                <Heart className="h-3 w-3 text-rose-500" />
+                                <span>Registered Family Members &amp; Medical Dependents ({empFms.length})</span>
+                              </p>
+                            </div>
+                            {empFms.length === 0 ? (
+                              <p className="text-[11px] text-slate-400 font-medium italic">No family members registered under this employee's medical pool.</p>
+                            ) : (
+                              <div className="space-y-1.5">
+                                {empFms.map(fm => (
+                                  <div key={fm.id} className="p-2 bg-slate-50 border border-slate-200/70 rounded-lg flex items-center justify-between text-xs">
+                                    <div>
+                                      <span className="font-bold text-slate-800">{fm.fullName}</span>
+                                      <span className="ml-2 text-[10px] bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded font-medium">{fm.relationship}</span>
+                                      <div className="text-[10px] text-slate-400 mt-0.5">
+                                        {fm.gender} • DOB: {fm.dob} {fm.phoneNumber ? `• Phone: ${fm.phoneNumber}` : ""}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                                        fm.medicalEligibility ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-500"
+                                      }`}>
+                                        {fm.medicalEligibility ? "Eligible" : "Ineligible"}
+                                      </span>
                                     </div>
                                   </div>
-                                  <div className="flex items-center gap-1">
-                                    <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                                      fm.medicalEligibility ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-500"
-                                    }`}>
-                                      {fm.medicalEligibility ? "Eligible" : "Ineligible"}
-                                    </span>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
 
                   {/* Linked HR Document Vault Attachments */}
-                  <div className="pt-4 border-t border-slate-100 col-span-2">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Linked HR Documents ({driveAssocs.length})</p>
-                    {driveAssocs.length === 0 ? (
-                      <p className="text-[11px] text-slate-400 mt-1 font-medium italic">No personnel files or contracts linked yet from the HR Document Vault.</p>
-                    ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
-                        {driveAssocs.map((assoc) => (
-                          <div key={assoc.id} className="p-2 bg-slate-50 border border-slate-200/60 rounded-lg flex items-center justify-between gap-3 text-xs">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <FileText className="h-4 w-4 text-sky-500 shrink-0" />
-                              <span className="font-semibold text-slate-700 truncate block max-w-[150px]" title={assoc.fileName}>
-                                {assoc.fileName}
-                              </span>
+                  {canSeeLinkedDocuments && (
+                    <div className="pt-4 border-t border-slate-100 col-span-2">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Linked HR Documents ({driveAssocs.length})</p>
+                      {driveAssocs.length === 0 ? (
+                        <p className="text-[11px] text-slate-400 mt-1 font-medium italic">No personnel files or contracts linked yet from the HR Document Vault.</p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+                          {driveAssocs.map((assoc) => (
+                            <div key={assoc.id} className="p-2 bg-slate-50 border border-slate-200/60 rounded-lg flex items-center justify-between gap-3 text-xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <FileText className="h-4 w-4 text-sky-500 shrink-0" />
+                                <span className="font-semibold text-slate-700 truncate block max-w-[150px]" title={assoc.fileName}>
+                                  {assoc.fileName}
+                                </span>
+                              </div>
+                              {assoc.webViewLink && (
+                                <a
+                                  href={assoc.webViewLink}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="p-1 text-sky-600 hover:text-sky-700 hover:bg-sky-50 rounded transition-all shrink-0"
+                                  title="Open Document"
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </a>
+                              )}
                             </div>
-                            {assoc.webViewLink && (
-                              <a
-                                href={assoc.webViewLink}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="p-1 text-sky-600 hover:text-sky-700 hover:bg-sky-50 rounded transition-all shrink-0"
-                                title="Open Document"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </a>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
             {/* Footer */}
             <div className="bg-slate-50 px-6 py-4 border-t flex justify-end gap-2">
-              <button
-                onClick={() => {
-                  setDetailModalOpen(false);
-                  handleOpenEdit(selectedEmployee);
-                }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-primary-custom hover:opacity-90 rounded-lg"
-              >
-                Edit Folder
-              </button>
+              {canEdit && (
+                <button
+                  onClick={() => {
+                    setDetailModalOpen(false);
+                    handleOpenEdit(selectedEmployee);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-primary-custom hover:opacity-90 rounded-lg"
+                >
+                  Edit Folder
+                </button>
+              )}
               <button
                 onClick={() => setDetailModalOpen(false)}
                 className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-200 hover:bg-slate-300 rounded-lg"

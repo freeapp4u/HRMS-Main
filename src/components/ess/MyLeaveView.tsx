@@ -2,57 +2,68 @@ import React, { useState, useMemo, useEffect } from "react";
 import {
   User,
   Employee,
+  Department,
   LeaveRecord,
+  LeaveEntitlement,
+  EmployeeLeaveBalance,
+  LeaveCarryOverRecord,
+  LeaveBalanceAdjustment,
   PublicHoliday,
   CompanyConfig,
   ModulePermission,
 } from "../../types";
-import { CalendarDays, PlusCircle, History, Wallet, ListChecks, CheckCircle2, XCircle, Lock, AlertCircle } from "lucide-react";
+import {
+  CalendarDays,
+  History,
+  Wallet,
+  Lock,
+  AlertCircle,
+  ExternalLink,
+  Clock,
+  ShieldCheck,
+  Filter,
+} from "lucide-react";
 import { resolveOwnEmployeeRecord, UNAUTHORIZED_EMPLOYEE_RECORD_MSG } from "../../utils/rbacUtils";
-import { calculateWorkingDaysCount, calculateEmployeeLeaveBalance } from "../../utils/leaveUtils";
-import { validateLeaveApplicationForm, focusFirstInvalidField } from "../../utils/validation";
-import { FormFieldError, ValidationSummary, fieldInputClass } from "../ui/FormFeedback";
-import { useToast, ConfirmDialog } from "../ui/ToastProvider";
+import { calculateEmployeeLeaveBalance, inferLeaveYear } from "../../utils/leaveUtils";
 
 interface MyLeaveViewProps {
   currentUser: User | null;
   employees: Employee[];
+  departments?: Department[];
   leaves: LeaveRecord[];
-  holidays: PublicHoliday[];
+  leaveEntitlements?: LeaveEntitlement[];
+  leaveBalances?: EmployeeLeaveBalance[];
+  leaveCarryOvers?: LeaveCarryOverRecord[];
+  leaveAdjustments?: LeaveBalanceAdjustment[];
+  holidays?: PublicHoliday[];
   companyConfig: CompanyConfig;
   permissions?: ModulePermission;
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
-  onUpdateLeaves: (leaves: LeaveRecord[], syncItem?: LeaveRecord) => void;
-  onLogAction: (module: string, action: string, record: string, details: string) => void;
+  cloudHydrating?: boolean;
   onSubTabChange?: (subTab: string) => void;
 }
 
 const SUBTABS = [
-  { id: "apply", label: "Apply for Leave", icon: PlusCircle },
-  { id: "history", label: "My Leave History", icon: History },
   { id: "balances", label: "My Leave Balance", icon: Wallet },
-  { id: "requests", label: "My Leave Requests", icon: ListChecks },
-  { id: "status", label: "Leave Approval Status", icon: CheckCircle2 },
+  { id: "history", label: "My Leave History", icon: History },
 ];
 
 export default function MyLeaveView({
   currentUser,
   employees,
+  departments = [],
   leaves,
-  holidays,
+  leaveEntitlements = [],
+  leaveCarryOvers = [],
+  leaveAdjustments = [],
   companyConfig,
   permissions,
   initialSubTab,
   requestedEmployeeId,
-  onUpdateLeaves,
-  onLogAction,
+  cloudHydrating = false,
   onSubTabChange,
 }: MyLeaveViewProps) {
-  const { showSuccess, showError } = useToast();
-  const canCreate = permissions ? permissions.actions.create : true;
-  const canCancel = permissions ? permissions.actions.edit : true;
-
   const myEmployee = useMemo(
     () => resolveOwnEmployeeRecord(currentUser, employees),
     [currentUser, employees]
@@ -65,7 +76,7 @@ export default function MyLeaveView({
   const visibleTabs = SUBTABS.filter((t) => !permissions || permissions.submenus[t.id] !== false);
   const [activeSubTab, setActiveSubTab] = useState<string>(() => {
     if (initialSubTab && visibleTabs.some((t) => t.id === initialSubTab)) return initialSubTab;
-    return visibleTabs[0]?.id || "apply";
+    return visibleTabs[0]?.id || "balances";
   });
 
   useEffect(() => {
@@ -87,56 +98,101 @@ export default function MyLeaveView({
     if (companyConfig.leaveTypesConfig && companyConfig.leaveTypesConfig.length > 0) {
       return companyConfig.leaveTypesConfig.filter((t) => t.status === "Active");
     }
-    return Object.entries(companyConfig.leaveAllocations || { Annual: 20, Sick: 12 }).map(([name, val], idx) => ({
+    return Object.entries(companyConfig.leaveAllocations || { "Annual Leave": 20, "Sick Leave": 12 }).map(([name, val], idx) => ({
       id: `LT_${idx}`,
       name,
       code: name.substring(0, 3).toUpperCase(),
-      description: `${name} Leave`,
+      description: `${name}`,
       annualEntitlement: val,
       isPaid: true,
       accrualRule: "Annual" as const,
-      carryForwardEligible: name === "Annual",
-      maxCarryForwardDays: name === "Annual" ? 10 : 0,
-      expirationPeriodMonths: 0,
+      carryForwardEligible: name.toLowerCase().includes("annual"),
+      maxCarryForwardDays: name.toLowerCase().includes("annual") ? 10 : 0,
+      expirationPeriodMonths: 12,
       requiresSupportingDocument: false,
       status: "Active" as const,
     }));
   }, [companyConfig]);
 
-  const leaveYear = companyConfig.leaveYearConfig?.yearName || String(new Date().getFullYear());
-  const workingDays = companyConfig.leaveYearConfig?.workingDays || ["Mon", "Tue", "Wed", "Thu", "Fri"];
-  const holidayDates = useMemo(() => holidays.map((h) => h.date), [holidays]);
-
-  const [leaveType, setLeaveType] = useState(leaveTypesConfig[0]?.name || "Annual");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [isHalfDay, setIsHalfDay] = useState(false);
-  const [reason, setReason] = useState("");
-  const [supportingDocUrl, setSupportingDocUrl] = useState("");
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [confirmCancelLeave, setConfirmCancelLeave] = useState<LeaveRecord | null>(null);
+  const activeLeaveYear = companyConfig.leaveYearConfig?.yearName || String(new Date().getFullYear());
+  const [selectedLeaveYear, setSelectedLeaveYear] = useState<string>(activeLeaveYear);
+  const [historyTypeFilter, setHistoryTypeFilter] = useState<string>("");
+  const [historyYearFilter, setHistoryYearFilter] = useState<string>("");
 
   const myLeaves = useMemo(() => {
     if (!myEmployee) return [];
     return leaves
       .filter((l) => !l.isDeleted && l.employeeId === myEmployee.employeeId)
-      .sort((a, b) => (b.createdDate || b.startDate).localeCompare(a.createdDate || a.startDate));
+      .sort((a, b) => (b.startDate || b.createdDate).localeCompare(a.startDate || a.createdDate));
   }, [leaves, myEmployee]);
+
+  const availableYears = useMemo(() => {
+    const yearSet = new Set<string>([activeLeaveYear]);
+    myLeaves.forEach((l) => yearSet.add(inferLeaveYear(l)));
+    leaveEntitlements
+      .filter((e) => !myEmployee || e.employeeId === myEmployee.employeeId)
+      .forEach((e) => {
+        if (e.leaveYear) yearSet.add(e.leaveYear);
+      });
+    leaveCarryOvers
+      .filter((c) => !myEmployee || c.employeeId === myEmployee.employeeId)
+      .forEach((c) => {
+        if (c.destinationLeaveYear) yearSet.add(c.destinationLeaveYear);
+      });
+    leaveAdjustments
+      .filter((a) => !myEmployee || a.employeeId === myEmployee.employeeId)
+      .forEach((a) => {
+        if (a.leaveYear) yearSet.add(a.leaveYear);
+      });
+    return Array.from(yearSet).sort((a, b) => b.localeCompare(a));
+  }, [activeLeaveYear, myLeaves, leaveEntitlements, leaveCarryOvers, leaveAdjustments, myEmployee]);
+
+  const myDeptName = useMemo(() => {
+    if (!myEmployee) return "-";
+    return departments.find((d) => d.id === myEmployee.departmentId)?.name || myEmployee.departmentId || "-";
+  }, [departments, myEmployee]);
 
   const myBalances = useMemo(() => {
     if (!myEmployee) return [];
     return leaveTypesConfig.map((lt) =>
-      calculateEmployeeLeaveBalance(myEmployee.employeeId, lt, leaveYear, myLeaves)
+      calculateEmployeeLeaveBalance(myEmployee.employeeId, lt, selectedLeaveYear, myLeaves, 0, 0, {
+        employee: myEmployee,
+        departmentName: myDeptName,
+        leaveEntitlements,
+        leaveCarryOvers,
+        leaveAdjustments,
+      })
     );
-  }, [leaveTypesConfig, myEmployee, leaveYear, myLeaves]);
+  }, [leaveTypesConfig, myEmployee, myDeptName, selectedLeaveYear, myLeaves, leaveEntitlements, leaveCarryOvers, leaveAdjustments]);
 
-  const selectedTypeConfig = leaveTypesConfig.find((t) => t.name === leaveType);
-  const selectedBalance = myBalances.find((b) => b.leaveTypeName === leaveType);
+  const myCarryOvers = useMemo(() => {
+    if (!myEmployee) return [];
+    return leaveCarryOvers
+      .filter(
+        (c) =>
+          c.employeeId === myEmployee.employeeId &&
+          c.status !== "Cancelled" &&
+          c.destinationLeaveYear === selectedLeaveYear
+      )
+      .map((c) => {
+        const matchedBal = myBalances.find(
+          (b) => b.leaveTypeId === c.leaveTypeId || b.leaveTypeName.toLowerCase() === c.leaveTypeName.toLowerCase()
+        );
+        return {
+          ...c,
+          carryOverRemainingBalance:
+            matchedBal?.carryOverRemaining ?? Math.max(0, c.carryOverAmount - (matchedBal?.leaveUtilized || 0)),
+        };
+      });
+  }, [myEmployee, leaveCarryOvers, selectedLeaveYear, myBalances]);
 
-  const daysCount = useMemo(() => {
-    if (!startDate || !endDate) return 0;
-    return calculateWorkingDaysCount(startDate, endDate, holidayDates, workingDays, isHalfDay);
-  }, [startDate, endDate, holidayDates, workingDays, isHalfDay]);
+  const filteredMyLeaves = useMemo(() => {
+    return myLeaves.filter((l) => {
+      if (historyTypeFilter && l.leaveType !== historyTypeFilter) return false;
+      if (historyYearFilter && inferLeaveYear(l) !== historyYearFilter) return false;
+      return true;
+    });
+  }, [myLeaves, historyTypeFilter, historyYearFilter]);
 
   if (isUnauthorizedTarget) {
     return (
@@ -160,284 +216,330 @@ export default function MyLeaveView({
     );
   }
 
-  const handleApplyLeave = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!canCreate) {
-      showError("Leave creation is currently restricted for your account.");
-      return;
-    }
-
-    const validation = validateLeaveApplicationForm({
-      employeeId: myEmployee.employeeId,
-      leaveType,
-      startDate,
-      endDate,
-      daysCount,
-      reason,
-      supportingDocumentUrl: supportingDocUrl,
-      leaveTypeConfig: selectedTypeConfig,
-      remainingBalance: selectedBalance?.remainingBalance,
-      existingLeaves: myLeaves,
-      mode: "add",
-    });
-
-    if (!validation.valid) {
-      setErrors(validation.errors);
-      focusFirstInvalidField(validation.errors, e.currentTarget);
-      return;
-    }
-
-    setErrors({});
-    const now = new Date().toISOString().replace("T", " ").substring(0, 19);
-    const newLeave: LeaveRecord = {
-      id: `LV_${Date.now()}`,
-      employeeId: myEmployee.employeeId,
-      leaveType,
-      startDate,
-      endDate,
-      daysCount,
-      isHalfDay,
-      reason: reason.trim(),
-      status: "Active",
-      remarks: "Submitted via Employee Self-Service",
-      supportingDocumentUrl: supportingDocUrl.trim() || undefined,
-      recordedBy: currentUser?.email || myEmployee.email,
-      createdDate: now,
-      updatedDate: now,
-      ...( { employeeEmail: currentUser?.email || myEmployee.email, ownerUid: currentUser?.id } as any ),
-    };
-
-    onUpdateLeaves([newLeave, ...leaves], newLeave);
-    onLogAction("Leave", "ESS Leave Submitted", myEmployee.employeeId, `Submitted ${leaveType} (${daysCount} days: ${startDate} to ${endDate})`);
-    showSuccess(`Leave request submitted (${daysCount} working day(s)).`);
-    setStartDate("");
-    setEndDate("");
-    setIsHalfDay(false);
-    setReason("");
-    setSupportingDocUrl("");
-    changeSubTab("requests");
-  };
-
-  const executeCancelLeave = () => {
-    if (!confirmCancelLeave || !canCancel) return;
-    if (confirmCancelLeave.employeeId !== myEmployee.employeeId) {
-      showError(UNAUTHORIZED_EMPLOYEE_RECORD_MSG);
-      setConfirmCancelLeave(null);
-      return;
-    }
-    const now = new Date().toISOString().replace("T", " ").substring(0, 19);
-    const updatedItem: LeaveRecord = {
-      ...confirmCancelLeave,
-      status: "Cancelled",
-      updatedDate: now,
-    };
-    const nextLeaves = leaves.map((l) => (l.id === confirmCancelLeave.id ? updatedItem : l));
-    onUpdateLeaves(nextLeaves, updatedItem);
-    onLogAction("Leave", "ESS Leave Cancelled", confirmCancelLeave.id, `Cancelled own leave request (${confirmCancelLeave.startDate} to ${confirmCancelLeave.endDate})`);
-    showSuccess("Leave request cancelled.");
-    setConfirmCancelLeave(null);
-  };
-
-  const activeLeaves = myLeaves.filter((l) => l.status === "Active");
+  const totalRemainingAll = myBalances.reduce((s, b) => s + b.remainingBalance, 0);
+  const totalTakenAll = myBalances.reduce((s, b) => s + b.leaveUtilized, 0);
+  const totalCarryAll = myBalances.reduce((s, b) => s + b.carriedForwardBalance, 0);
 
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
+      {cloudHydrating && (
+        <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl px-4 py-2 text-xs font-semibold">
+          Loading your leave balances and history from Cloud Firestore...
+        </div>
+      )}
+
+      {/* Header & Read-Only ESS Notice */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-2xs">
         <div>
-          <h1 className="text-lg font-extrabold text-slate-800">My Leave</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Apply for leave, monitor your balances for leave year {leaveYear}, and track request status ({myEmployee.employeeId}).
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-lg font-extrabold text-slate-800">My Leave</h1>
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 flex items-center gap-1">
+              <ShieldCheck className="h-3 w-3 text-[#002B5B]" />
+              <span>HR-Managed Leave Ledger</span>
+            </span>
+          </div>
+          <p className="text-xs text-slate-500 mt-1">
+            View your live leave entitlements, carry-over balances, adjustments, and HR-recorded leave history ({myEmployee.employeeId} • {myDeptName}).
           </p>
         </div>
-        <div className="px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1.5">
-          <CalendarDays className="h-4 w-4 text-primary-custom" />
-          <span>Active Requests: {activeLeaves.length}</span>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
+            {visibleTabs.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeSubTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => changeSubTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                    isActive
+                      ? "bg-[#002B5B] text-white shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
-      {/* 1. Apply for Leave */}
-      {activeSubTab === "apply" && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-            <h2 className="text-sm font-extrabold text-slate-800">Apply for Leave</h2>
-            <form noValidate onSubmit={handleApplyLeave} className="space-y-4">
-              <ValidationSummary errors={errors} />
+      {/* Summary KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-between">
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Remaining Leave ({selectedLeaveYear})</span>
+            <span className="text-xl font-black text-emerald-700">{totalRemainingAll} days</span>
+          </div>
+          <CalendarDays className="h-6 w-6 text-emerald-600" />
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-between">
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Approved Carry-Over ({selectedLeaveYear})</span>
+            <span className="text-xl font-black text-indigo-700">{totalCarryAll} days</span>
+          </div>
+          <Wallet className="h-6 w-6 text-indigo-600" />
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-between">
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Leave Taken ({selectedLeaveYear})</span>
+            <span className="text-xl font-black text-slate-800">{totalTakenAll} days</span>
+          </div>
+          <Clock className="h-6 w-6 text-slate-600" />
+        </div>
+      </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-700">Leave Type *</label>
-                  <select
-                    data-field="leaveType"
-                    value={leaveType}
-                    onChange={(e) => {
-                      setLeaveType(e.target.value);
-                      if (errors.leaveType) setErrors((p) => ({ ...p, leaveType: "" }));
-                    }}
-                    className={fieldInputClass(Boolean(errors.leaveType), "w-full px-3 py-2 border rounded-lg text-xs bg-white font-bold")}
-                  >
-                    {leaveTypesConfig.map((lt) => (
-                      <option key={lt.id} value={lt.name}>
-                        {lt.name} ({myBalances.find((b) => b.leaveTypeName === lt.name)?.remainingBalance ?? lt.annualEntitlement} days available)
-                      </option>
-                    ))}
-                  </select>
-                  <FormFieldError error={errors.leaveType} />
-                </div>
-
-                <div className="flex items-center pt-5">
-                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={isHalfDay}
-                      onChange={(e) => {
-                        setIsHalfDay(e.target.checked);
-                        if (e.target.checked && startDate) setEndDate(startDate);
-                      }}
-                      className="h-4 w-4 rounded text-primary-custom"
-                    />
-                    <span>Half-Day Leave (0.5 day)</span>
-                  </label>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-700">Start Date *</label>
-                  <input
-                    data-field="startDate"
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => {
-                      setStartDate(e.target.value);
-                      if (isHalfDay) setEndDate(e.target.value);
-                      if (errors.startDate) setErrors((p) => ({ ...p, startDate: "" }));
-                    }}
-                    className={fieldInputClass(Boolean(errors.startDate), "w-full px-3 py-2 border rounded-lg text-xs")}
-                  />
-                  <FormFieldError error={errors.startDate} />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-700">End Date *</label>
-                  <input
-                    data-field="endDate"
-                    type="date"
-                    value={endDate}
-                    disabled={isHalfDay}
-                    onChange={(e) => {
-                      setEndDate(e.target.value);
-                      if (errors.endDate) setErrors((p) => ({ ...p, endDate: "" }));
-                    }}
-                    className={fieldInputClass(Boolean(errors.endDate), "w-full px-3 py-2 border rounded-lg text-xs disabled:bg-slate-100")}
-                  />
-                  <FormFieldError error={errors.endDate} />
-                </div>
+      {/* TAB 1: MY LEAVE BALANCE */}
+      {activeSubTab === "balances" && (
+        <div className="space-y-6">
+          {/* Leave Summary by Leave Type */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-800">My Leave Balance Summary</h2>
+                <p className="text-[11px] text-slate-500">Live balances synchronized with Ethiopian Reinsurance HR Leave Records</p>
               </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-600">Calculated Working Days (excludes weekends &amp; public holidays)</span>
-                <span className="font-black text-primary-custom text-sm">{daysCount} day(s)</span>
-              </div>
-              <FormFieldError error={errors.daysCount} />
-
-              {selectedTypeConfig?.requiresSupportingDocument && (
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-slate-700">Supporting Document Reference / URL *</label>
-                  <input
-                    data-field="supportingDocumentUrl"
-                    type="text"
-                    value={supportingDocUrl}
-                    onChange={(e) => {
-                      setSupportingDocUrl(e.target.value);
-                      if (errors.supportingDocumentUrl) setErrors((p) => ({ ...p, supportingDocumentUrl: "" }));
-                    }}
-                    placeholder="Medical certificate or official reference link"
-                    className={fieldInputClass(Boolean(errors.supportingDocumentUrl), "w-full px-3 py-2 border rounded-lg text-xs")}
-                  />
-                  <FormFieldError error={errors.supportingDocumentUrl} />
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <label className="block text-xs font-bold text-slate-700">Reason *</label>
-                <textarea
-                  data-field="reason"
-                  rows={3}
-                  value={reason}
-                  onChange={(e) => {
-                    setReason(e.target.value);
-                    if (errors.reason) setErrors((p) => ({ ...p, reason: "" }));
-                  }}
-                  placeholder="Provide reason for leave request..."
-                  className={fieldInputClass(Boolean(errors.reason), "w-full px-3 py-2 border rounded-lg text-xs")}
-                />
-                <FormFieldError error={errors.reason} />
-              </div>
-
-              <div className="flex justify-end pt-2 border-t">
-                <button
-                  type="submit"
-                  disabled={!canCreate}
-                  className="px-4 py-2 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 disabled:opacity-50"
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-bold text-slate-600">Leave Year:</label>
+                <select
+                  value={selectedLeaveYear}
+                  onChange={(e) => setSelectedLeaveYear(e.target.value)}
+                  className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-bold bg-white"
                 >
-                  Submit Leave Request
-                </button>
+                  {availableYears.map((y) => (
+                    <option key={y} value={y}>{y}</option>
+                  ))}
+                </select>
               </div>
-            </form>
+            </div>
+
+            <div className="border rounded-lg overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500">
+                    <th className="px-4 py-3">Leave Type</th>
+                    <th className="px-4 py-3 text-center">Entitlement</th>
+                    <th className="px-4 py-3 text-center">Carry-Over</th>
+                    <th className="px-4 py-3 text-center">Leave Taken</th>
+                    <th className="px-4 py-3 text-center bg-slate-100 text-slate-800">Remaining</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {myBalances.map((b) => (
+                    <tr key={b.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-bold text-slate-800">{b.leaveTypeName}</td>
+                      <td className="px-4 py-3 text-center font-semibold text-slate-700">{b.annualEntitlement} d</td>
+                      <td className="px-4 py-3 text-center font-bold text-indigo-700">{b.carriedForwardBalance} d</td>
+                      <td className="px-4 py-3 text-center font-bold text-rose-600">{b.leaveUtilized} d</td>
+                      <td className="px-4 py-3 text-center font-black text-emerald-700 bg-slate-50/70">
+                        {b.remainingBalance} d
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
 
-          <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-3 shadow-2xs">
-            <h3 className="text-xs font-black uppercase tracking-wider text-slate-500">
-              Available Balance Summary
-            </h3>
-            {myBalances.map((bal) => (
-              <div key={bal.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
-                <div>
-                  <p className="font-bold text-slate-800">{bal.leaveTypeName}</p>
-                  <p className="text-[10px] text-slate-500">
-                    Used {bal.leaveUtilized} of {bal.openingBalance} days
-                  </p>
-                </div>
-                <span className="text-base font-black text-primary-custom">{bal.remainingBalance}</span>
-              </div>
-            ))}
+          {/* Full 13-Column Unified Leave Balance Breakdown */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-800">Detailed Leave Balance Breakdown ({selectedLeaveYear})</h2>
+              <p className="text-[11px] text-slate-500">
+                Total Available = Opening Balance + Annual Leave Entitlement + Carry-Over + Additional Credits; Remaining = Total Available - Leave Taken - Adjustments
+              </p>
+            </div>
+            <div className="border rounded-lg overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500 whitespace-nowrap">
+                    <th className="px-3 py-2.5">Employee ID</th>
+                    <th className="px-3 py-2.5">Employee Name</th>
+                    <th className="px-3 py-2.5">Department</th>
+                    <th className="px-3 py-2.5">Leave Type</th>
+                    <th className="px-3 py-2.5 text-center">Leave Year</th>
+                    <th className="px-3 py-2.5 text-center">Opening Balance</th>
+                    <th className="px-3 py-2.5 text-center">Annual Entitlement</th>
+                    <th className="px-3 py-2.5 text-center">Carry-Over Balance</th>
+                    <th className="px-3 py-2.5 text-center">Additional Credits</th>
+                    <th className="px-3 py-2.5 text-center">Total Available</th>
+                    <th className="px-3 py-2.5 text-center">Leave Taken</th>
+                    <th className="px-3 py-2.5 text-center">Adjustments</th>
+                    <th className="px-3 py-2.5 text-center bg-slate-100 text-slate-800">Remaining Balance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 whitespace-nowrap">
+                  {myBalances.map((b) => (
+                    <tr key={`det_${b.id}`} className="hover:bg-slate-50">
+                      <td className="px-3 py-2.5 font-mono font-bold text-[#002B5B]">{b.employeeId}</td>
+                      <td className="px-3 py-2.5 font-semibold text-slate-800">{myEmployee.fullName}</td>
+                      <td className="px-3 py-2.5 text-slate-600">{myDeptName}</td>
+                      <td className="px-3 py-2.5 font-bold text-sky-700">{b.leaveTypeName}</td>
+                      <td className="px-3 py-2.5 text-center font-semibold">{b.leaveYear}</td>
+                      <td className="px-3 py-2.5 text-center">{b.openingBalance} d</td>
+                      <td className="px-3 py-2.5 text-center">{b.annualEntitlement} d</td>
+                      <td className="px-3 py-2.5 text-center font-bold text-indigo-700">{b.carriedForwardBalance} d</td>
+                      <td className="px-3 py-2.5 text-center text-emerald-700 font-semibold">{b.additionalCredits || 0} d</td>
+                      <td className="px-3 py-2.5 text-center font-extrabold text-slate-800">
+                        {b.totalAvailableLeave ?? (b.openingBalance + b.annualEntitlement + b.carriedForwardBalance + (b.additionalCredits || 0))} d
+                      </td>
+                      <td className="px-3 py-2.5 text-center font-bold text-rose-600">{b.leaveUtilized} d</td>
+                      <td className="px-3 py-2.5 text-center text-amber-700 font-semibold">{b.leaveAdjustments || 0} d</td>
+                      <td className="px-3 py-2.5 text-center font-black text-emerald-700 bg-slate-50/70">{b.remainingBalance} d</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Carry-Over Visibility Section */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-800">Carry-Over Visibility ({selectedLeaveYear})</h2>
+              <p className="text-[11px] text-slate-500">Approved unused leave carried forward from prior years and its policy expiration window</p>
+            </div>
+            <div className="border rounded-lg overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500">
+                    <th className="px-4 py-2.5">Leave Type</th>
+                    <th className="px-4 py-2.5 text-center">Previous Leave Year</th>
+                    <th className="px-4 py-2.5 text-center">Carry-Over Days</th>
+                    <th className="px-4 py-2.5 text-center">Current Leave Year</th>
+                    <th className="px-4 py-2.5 text-center">Carry-Over Expiry Date</th>
+                    <th className="px-4 py-2.5 text-center">Carry-Over Remaining Balance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {myCarryOvers.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="text-center py-6 text-slate-400">
+                        No approved carry-over leave recorded for {selectedLeaveYear}.
+                      </td>
+                    </tr>
+                  ) : (
+                    myCarryOvers.map((co) => (
+                      <tr key={co.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 font-bold text-slate-800">{co.leaveTypeName}</td>
+                        <td className="px-4 py-2.5 text-center font-semibold">{co.sourceLeaveYear}</td>
+                        <td className="px-4 py-2.5 text-center font-bold text-indigo-700">{co.carryOverAmount} d</td>
+                        <td className="px-4 py-2.5 text-center font-semibold">{co.destinationLeaveYear}</td>
+                        <td className="px-4 py-2.5 text-center text-amber-800 font-semibold">{co.expirationDate || "No Expiry"}</td>
+                        <td className="px-4 py-2.5 text-center font-black text-emerald-700">{co.carryOverRemainingBalance} d</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
-      {/* 2. My Leave History */}
+      {/* TAB 2: MY LEAVE HISTORY */}
       {activeSubTab === "history" && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-          <h2 className="text-sm font-extrabold text-slate-800">My Leave History ({myLeaves.length})</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-800">My Leave History ({filteredMyLeaves.length})</h2>
+              <p className="text-[11px] text-slate-500">Read-only register of HR-recorded leave transactions for your account</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Filter className="h-3.5 w-3.5 text-slate-400" />
+              <select
+                value={historyTypeFilter}
+                onChange={(e) => setHistoryTypeFilter(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white"
+              >
+                <option value="">All Leave Types</option>
+                {leaveTypesConfig.map((lt) => (
+                  <option key={lt.id} value={lt.name}>{lt.name}</option>
+                ))}
+              </select>
+              <select
+                value={historyYearFilter}
+                onChange={(e) => setHistoryYearFilter(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white"
+              >
+                <option value="">All Leave Years</option>
+                {availableYears.map((y) => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           <div className="border rounded-lg overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500">
+                <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500 whitespace-nowrap">
+                  <th className="px-4 py-2.5">Leave Ref #</th>
                   <th className="px-4 py-2.5">Leave Type</th>
-                  <th className="px-4 py-2.5">Period</th>
-                  <th className="px-4 py-2.5 text-center">Days</th>
-                  <th className="px-4 py-2.5">Reason</th>
-                  <th className="px-4 py-2.5 text-center">Status</th>
+                  <th className="px-4 py-2.5">Start Date</th>
+                  <th className="px-4 py-2.5">End Date</th>
+                  <th className="px-4 py-2.5 text-center">Leave Days</th>
+                  <th className="px-4 py-2.5 text-center">Leave Year</th>
+                  <th className="px-4 py-2.5 text-center">Record Status</th>
+                  <th className="px-4 py-2.5">HR Remarks / Reason</th>
+                  <th className="px-4 py-2.5 text-center">Document</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {myLeaves.length === 0 ? (
+                {filteredMyLeaves.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="text-center py-8 text-slate-400">No leave records found.</td>
+                    <td colSpan={9} className="text-center py-8 text-slate-400">
+                      No leave history records found for the selected filters.
+                    </td>
                   </tr>
                 ) : (
-                  myLeaves.map((l) => (
+                  filteredMyLeaves.map((l) => (
                     <tr key={l.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-2.5 font-mono font-bold text-[#002B5B]">{l.leaveRefNo || l.id}</td>
                       <td className="px-4 py-2.5 font-bold text-slate-800">{l.leaveType}</td>
-                      <td className="px-4 py-2.5">{l.startDate} to {l.endDate}</td>
-                      <td className="px-4 py-2.5 text-center font-bold">{l.daysCount}</td>
-                      <td className="px-4 py-2.5 text-slate-600">{l.reason}</td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">{l.startDate}</td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">{l.endDate}</td>
+                      <td className="px-4 py-2.5 text-center font-bold">{l.daysCount} d</td>
+                      <td className="px-4 py-2.5 text-center font-semibold">{inferLeaveYear(l)}</td>
                       <td className="px-4 py-2.5 text-center">
-                        <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                          l.status === "Active" ? "bg-emerald-100 text-emerald-700" :
-                          l.status === "Completed" ? "bg-blue-100 text-blue-700" :
-                          "bg-slate-200 text-slate-600"
-                        }`}>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            l.status === "Active"
+                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              : l.status === "Completed"
+                              ? "bg-blue-50 text-blue-700 border border-blue-200"
+                              : "bg-slate-100 text-slate-600 border border-slate-200"
+                          }`}
+                        >
                           {l.status}
                         </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600">
+                        <span>{l.remarks || l.reason || "-"}</span>
+                        {l.approvalReference && (
+                          <span className="block text-[10px] text-slate-400 font-medium mt-0.5">
+                            Ref: {l.approvalReference}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-center">
+                        {l.supportingDocumentUrl ? (
+                          <a
+                            href={l.supportingDocumentUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-sky-600 hover:text-sky-800 font-semibold"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>View</span>
+                          </a>
+                        ) : (
+                          <span className="text-slate-400">-</span>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -447,127 +549,6 @@ export default function MyLeaveView({
           </div>
         </div>
       )}
-
-      {/* 3. My Leave Balance */}
-      {activeSubTab === "balances" && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-          <h2 className="text-sm font-extrabold text-slate-800">My Leave Balance ({leaveYear})</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {myBalances.map((b) => (
-              <div key={b.id} className="p-4 border border-slate-200 rounded-xl bg-slate-50/50 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-extrabold text-sm text-slate-800">{b.leaveTypeName}</h3>
-                  <span className="text-lg font-black text-primary-custom">{b.remainingBalance} d</span>
-                </div>
-                <div className="grid grid-cols-3 gap-2 text-[11px] pt-2 border-t border-slate-200">
-                  <div>
-                    <span className="text-slate-400 block">Entitlement</span>
-                    <span className="font-bold text-slate-700">{b.annualEntitlement} d</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block">Carried Fwd</span>
-                    <span className="font-bold text-slate-700">{b.carriedForwardBalance} d</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block">Utilized</span>
-                    <span className="font-bold text-slate-700">{b.leaveUtilized} d</span>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 4. My Leave Requests */}
-      {activeSubTab === "requests" && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-          <h2 className="text-sm font-extrabold text-slate-800">My Leave Requests</h2>
-          {myLeaves.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400">You have not submitted any leave requests.</div>
-          ) : (
-            <div className="space-y-3">
-              {myLeaves.map((l) => (
-                <div key={l.id} className="p-4 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="font-extrabold text-slate-800">{l.leaveType}</span>
-                      <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                        l.status === "Active" ? "bg-emerald-100 text-emerald-700" :
-                        l.status === "Completed" ? "bg-blue-100 text-blue-700" :
-                        "bg-slate-200 text-slate-600"
-                      }`}>
-                        {l.status}
-                      </span>
-                    </div>
-                    <p className="text-slate-600">{l.startDate} to {l.endDate} ({l.daysCount} working day(s))</p>
-                    <p className="text-[11px] text-slate-500">{l.reason}</p>
-                  </div>
-                  {canCancel && l.status === "Active" && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmCancelLeave(l)}
-                      className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold flex items-center gap-1 self-start sm:self-center"
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      Cancel Request
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 5. Leave Approval Status */}
-      {activeSubTab === "status" && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-2xs">
-          <h2 className="text-sm font-extrabold text-slate-800">Leave Approval Status Tracker</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-            <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200">
-              <span className="text-[10px] font-bold uppercase text-emerald-700">Active / Approved</span>
-              <p className="text-2xl font-black text-emerald-800 mt-1">{myLeaves.filter((l) => l.status === "Active").length}</p>
-            </div>
-            <div className="p-4 rounded-xl bg-blue-50 border border-blue-200">
-              <span className="text-[10px] font-bold uppercase text-blue-700">Completed</span>
-              <p className="text-2xl font-black text-blue-800 mt-1">{myLeaves.filter((l) => l.status === "Completed").length}</p>
-            </div>
-            <div className="p-4 rounded-xl bg-slate-100 border border-slate-200">
-              <span className="text-[10px] font-bold uppercase text-slate-600">Cancelled</span>
-              <p className="text-2xl font-black text-slate-700 mt-1">{myLeaves.filter((l) => l.status === "Cancelled").length}</p>
-            </div>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {myLeaves.map((l) => (
-              <div key={l.id} className="py-3 flex items-center justify-between text-xs">
-                <div>
-                  <p className="font-bold text-slate-800">{l.leaveType} ({l.startDate} – {l.endDate})</p>
-                  <p className="text-[11px] text-slate-500">Updated: {l.updatedDate || l.createdDate}</p>
-                </div>
-                <span className="font-bold text-slate-700">{l.status}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <ConfirmDialog
-        isOpen={Boolean(confirmCancelLeave)}
-        title="Cancel Leave Request"
-        message={
-          confirmCancelLeave ? (
-            <>
-              Are you sure you want to cancel your <strong>{confirmCancelLeave.leaveType}</strong> request for{" "}
-              <strong>{confirmCancelLeave.startDate}</strong> to <strong>{confirmCancelLeave.endDate}</strong>?
-            </>
-          ) : null
-        }
-        confirmText="Cancel Leave"
-        variant="warning"
-        onConfirm={executeCancelLeave}
-        onCancel={() => setConfirmCancelLeave(null)}
-      />
     </div>
   );
 }

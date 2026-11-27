@@ -7,7 +7,7 @@ export default defineConfig(({ command }) => {
   const disableHmr = process.env.DISABLE_HMR === 'true';
 
   return {
-    base: command === 'build' ? '/HRMS-Main/' : '/',
+    base: process.env.GITHUB_ACTIONS === 'true' ? '/HRMS-Main/' : '/',
     plugins: [react(), tailwindcss()],
 
     resolve: {

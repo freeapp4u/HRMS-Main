@@ -7,10 +7,12 @@ import {
   getModuleSubmenusForRole,
 } from "../config/permissions";
 import {
+  DEFAULT_ROLES,
   createEmptyModulePermissions,
   enforceAdminSafeguard,
   getDefaultDataScope,
   getDefaultRolePermissions,
+  getSubmenuActionPermission,
   normalizeRolePermissions
 } from "../utils/rbacUtils";
 import {
@@ -34,6 +36,7 @@ interface RoleMatrixProps {
   canEdit?: boolean;
   canDelete?: boolean;
   canExport?: boolean;
+  canPrint?: boolean;
   onUpdateRoles: (roles: SystemRole[], deletedRoleId?: string) => void;
   onUpdateRolePermissions: (perms: RolePermissions[]) => void;
   onLogAction: (module: string, action: string, record: string, details: string) => void;
@@ -49,10 +52,12 @@ export default function RoleMatrix({
   canEdit = true,
   canDelete = true,
   canExport = true,
+  canPrint,
   onUpdateRoles,
   onUpdateRolePermissions,
   onLogAction
 }: RoleMatrixProps) {
+  const effectiveCanPrint = canPrint ?? canExport;
   const [selectedRoleId, setSelectedRoleId] = useState<string>(roles[0]?.id || "Administrator");
   const [searchTerm, setSearchTerm] = useState("");
   const [roleSearch, setRoleSearch] = useState("");
@@ -132,6 +137,7 @@ export default function RoleMatrix({
       Object.keys(modulePerm.submenus).forEach(key => {
         modulePerm.submenus[key] = false;
       });
+      modulePerm.submenuActions = {};
       Object.keys(modulePerm.actions).forEach(key => {
         (modulePerm.actions as any)[key] = false;
       });
@@ -164,12 +170,18 @@ export default function RoleMatrix({
     }
 
     const updated: RolePermissions = JSON.parse(JSON.stringify(localPermissions));
-    const nextVal = !updated.modulePermissions[moduleId].submenus[submenuId];
-    updated.modulePermissions[moduleId].submenus[submenuId] = nextVal;
+    const modPerm = updated.modulePermissions[moduleId];
+    const nextVal = !modPerm.submenus[submenuId];
+    modPerm.submenus[submenuId] = nextVal;
 
     if (nextVal) {
-      updated.modulePermissions[moduleId].enabled = true;
-      updated.modulePermissions[moduleId].actions.view = true;
+      modPerm.enabled = true;
+      modPerm.actions.view = true;
+      if (modPerm.submenuActions?.[submenuId]?.view === false) {
+        modPerm.submenuActions[submenuId].view = true;
+      }
+    } else if (modPerm.submenuActions?.[submenuId]) {
+      delete modPerm.submenuActions[submenuId];
     }
 
     setLocalPermissions(updated);
@@ -181,25 +193,85 @@ export default function RoleMatrix({
     if (
       selectedRole?.id === "Administrator" &&
       moduleId === "settings" &&
-      (action === "view" || action === "edit") &&
+      (action === "view" || action === "edit" || action === "manage") &&
       localPermissions.modulePermissions[moduleId]?.actions[action]
     ) {
-      showBanner("error", "Safeguard: Administrators must retain View and Edit permissions for Administration.");
+      showBanner("error", "Safeguard: Administrators must retain View, Edit, and Manage permissions for Administration.");
       return;
     }
 
     const updated: RolePermissions = JSON.parse(JSON.stringify(localPermissions));
-    updated.modulePermissions[moduleId].actions[action] = !updated.modulePermissions[moduleId].actions[action];
+    const modPerm = updated.modulePermissions[moduleId];
+    const nextVal = !modPerm.actions[action];
+    modPerm.actions[action] = nextVal;
 
-    if (updated.modulePermissions[moduleId].actions[action]) {
-      updated.modulePermissions[moduleId].enabled = true;
+    if (nextVal) {
+      modPerm.enabled = true;
       if (action !== "view") {
-        updated.modulePermissions[moduleId].actions.view = true;
+        modPerm.actions.view = true;
       }
+    }
+
+    // Clear explicit submenu override for this action so submenu follows module toggle cleanly unless customized later
+    if (modPerm.submenuActions) {
+      Object.keys(modPerm.submenuActions).forEach(subId => {
+        if (modPerm.submenuActions?.[subId] && action in modPerm.submenuActions[subId]) {
+          delete modPerm.submenuActions[subId][action];
+        }
+      });
     }
 
     setLocalPermissions(updated);
     setHasUnsavedChanges(true);
+  };
+
+  const handleToggleSubmenuAction = (moduleId: string, submenuId: string, action: keyof ActionPermissions) => {
+    if (!localPermissions || !canEdit) return;
+    if (
+      selectedRole?.id === "Administrator" &&
+      moduleId === "settings" &&
+      (submenuId === "roles" || submenuId === "users") &&
+      (action === "view" || action === "edit" || action === "manage") &&
+      getSubmenuActionPermission(localPermissions.modulePermissions[moduleId], submenuId, action)
+    ) {
+      showBanner("error", "Safeguard: Administrators must retain full management access to Roles & User Management.");
+      return;
+    }
+
+    const updated: RolePermissions = JSON.parse(JSON.stringify(localPermissions));
+    const modPerm = updated.modulePermissions[moduleId];
+    const currentEffective = getSubmenuActionPermission(modPerm, submenuId, action);
+    const nextVal = !currentEffective;
+
+    if (!modPerm.submenuActions) modPerm.submenuActions = {};
+    if (!modPerm.submenuActions[submenuId]) modPerm.submenuActions[submenuId] = {};
+
+    modPerm.submenuActions[submenuId][action] = nextVal;
+
+    if (nextVal) {
+      modPerm.enabled = true;
+      modPerm.submenus[submenuId] = true;
+      modPerm.actions.view = true;
+      if (action !== "view") {
+        modPerm.submenuActions[submenuId].view = true;
+      }
+    } else if (action === "view") {
+      modPerm.submenus[submenuId] = false;
+      (["create", "edit", "delete", "approve", "export", "print", "manage"] as (keyof ActionPermissions)[]).forEach(a => {
+        modPerm.submenuActions![submenuId][a] = false;
+      });
+    }
+
+    setLocalPermissions(updated);
+    setHasUnsavedChanges(true);
+  };
+
+  const handleResetRoleDefaults = () => {
+    if (!selectedRole || !canEdit) return;
+    const defaults = getDefaultRolePermissions(selectedRole.id);
+    setLocalPermissions(JSON.parse(JSON.stringify(defaults)));
+    setHasUnsavedChanges(true);
+    showBanner("info", `Loaded standard default permissions for "${selectedRole.name}". Click Save or Save & Apply to apply.`);
   };
 
   const handleChangeDataScope = (moduleId: string, scope: DataScope) => {
@@ -220,6 +292,7 @@ export default function RoleMatrix({
 
     Object.keys(updated.modulePermissions).forEach(moduleId => {
       const module = updated.modulePermissions[moduleId];
+      module.submenuActions = {};
       if (type === "none") {
         module.enabled = false;
         Object.keys(module.actions).forEach(a => ((module.actions as any)[a] = false));
@@ -487,7 +560,9 @@ export default function RoleMatrix({
             mp?.actions.edit ? "Yes" : "No",
             mp?.actions.delete ? "Yes" : "No",
             mp?.actions.approve ? "Yes" : "No",
-            mp?.actions.export ? "Yes" : "No"
+            mp?.actions.export ? "Yes" : "No",
+            mp?.actions.print ? "Yes" : "No",
+            mp?.actions.manage ? "Yes" : "No"
           ];
         })
       : [];
@@ -530,7 +605,9 @@ export default function RoleMatrix({
                 { header: "Edit", align: "center" },
                 { header: "Delete", align: "center" },
                 { header: "Approve", align: "center" },
-                { header: "Export", align: "center" }
+                { header: "Export", align: "center" },
+                { header: "Print", align: "center" },
+                { header: "Manage", align: "center" }
               ],
               rows: matrixRows
             }
@@ -552,19 +629,19 @@ export default function RoleMatrix({
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          {effectiveCanPrint && (
+            <ReportPrintButton
+              printData={buildRoleMatrixReportPayload}
+              companyConfig={companyConfig}
+              label="Print"
+            />
+          )}
           {canExport && (
-            <>
-              <ReportPrintButton
-                printData={buildRoleMatrixReportPayload}
-                companyConfig={companyConfig}
-                label="Print"
-              />
-              <ReportPDFExportButton
-                reportData={buildRoleMatrixReportPayload}
-                companyConfig={companyConfig}
-                label="Export PDF"
-              />
-            </>
+            <ReportPDFExportButton
+              reportData={buildRoleMatrixReportPayload}
+              companyConfig={companyConfig}
+              label="Export PDF"
+            />
           )}
           {canEdit && (
             <>
@@ -578,23 +655,42 @@ export default function RoleMatrix({
                   New Role
                 </button>
               )}
+              {selectedRole && DEFAULT_ROLES.some(dr => dr.id === selectedRole.id) && (
+                <button
+                  type="button"
+                  onClick={handleResetRoleDefaults}
+                  className="px-3 py-1.5 bg-white border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-50 flex items-center gap-1.5"
+                  title="Reset role matrix to system defaults"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset Defaults
+                </button>
+              )}
               {hasUnsavedChanges && (
                 <button
                   type="button"
                   onClick={handleCancelChanges}
                   className="px-3 py-1.5 bg-slate-100 border border-slate-200 text-slate-600 text-xs font-bold rounded-lg hover:bg-slate-200 flex items-center gap-1.5"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
                   Cancel
                 </button>
               )}
+              <button
+                type="button"
+                onClick={executeSavePermissions}
+                disabled={!hasUnsavedChanges || isSaving}
+                className="px-3.5 py-1.5 bg-white border border-primary-custom text-primary-custom text-xs font-black rounded-lg hover:bg-blue-50 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Save
+              </button>
               <button
                 type="button"
                 onClick={() => setConfirmSaveOpen(true)}
                 disabled={!hasUnsavedChanges || isSaving}
                 className="px-4 py-1.5 bg-primary-custom text-white text-xs font-black rounded-lg hover:opacity-95 flex items-center gap-1.5 shadow-md disabled:opacity-50"
               >
-                {isSaving ? <Settings className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {isSaving ? <Settings className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
                 Save &amp; Apply
               </button>
             </>
@@ -806,17 +902,19 @@ export default function RoleMatrix({
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse min-w-[880px]">
+              <table className="w-full text-left border-collapse min-w-[980px]">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-black uppercase tracking-wider text-slate-400">
-                    <th className="px-6 py-3 w-1/3">Module &amp; Hierarchy</th>
-                    <th className="px-3 py-3 text-center">Scope</th>
-                    <th className="px-3 py-3 text-center">View</th>
-                    <th className="px-3 py-3 text-center">Create</th>
-                    <th className="px-3 py-3 text-center">Edit</th>
-                    <th className="px-3 py-3 text-center">Delete</th>
-                    <th className="px-3 py-3 text-center">Approve</th>
-                    <th className="px-3 py-3 text-center">Export</th>
+                    <th className="px-6 py-3 w-[30%]">Module &amp; Submenu Hierarchy</th>
+                    <th className="px-2.5 py-3 text-center">Scope</th>
+                    <th className="px-2 py-3 text-center">View</th>
+                    <th className="px-2 py-3 text-center">Create</th>
+                    <th className="px-2 py-3 text-center">Edit</th>
+                    <th className="px-2 py-3 text-center">Delete</th>
+                    <th className="px-2 py-3 text-center">Approve</th>
+                    <th className="px-2 py-3 text-center">Export</th>
+                    <th className="px-2 py-3 text-center">Print</th>
+                    <th className="px-2 py-3 text-center">Manage</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -829,6 +927,16 @@ export default function RoleMatrix({
                     const currentScope = selectedRole?.id === "Employee"
                       ? "own"
                       : (localModule.dataScope || getDefaultDataScope(selectedRole?.id));
+                    const actionList: (keyof ActionPermissions)[] = [
+                      "view",
+                      "create",
+                      "edit",
+                      "delete",
+                      "approve",
+                      "export",
+                      "print",
+                      "manage"
+                    ];
 
                     return (
                       <React.Fragment key={module.id}>
@@ -859,7 +967,7 @@ export default function RoleMatrix({
                               </div>
                             </div>
                           </td>
-                          <td className="px-3 py-4 text-center">
+                          <td className="px-2.5 py-4 text-center">
                             <select
                               value={currentScope}
                               disabled={!localModule.enabled || !canEdit || selectedRole?.id === "Employee"}
@@ -871,11 +979,11 @@ export default function RoleMatrix({
                               <option value="all">All Company</option>
                             </select>
                           </td>
-                          {(["view", "create", "edit", "delete", "approve", "export"] as (keyof ActionPermissions)[]).map(action => (
-                            <td key={action} className="px-3 py-4 text-center">
+                          {actionList.map(action => (
+                            <td key={action} className="px-2 py-4 text-center">
                               <input
                                 type="checkbox"
-                                checked={localModule.actions[action]}
+                                checked={Boolean(localModule.actions[action])}
                                 disabled={!localModule.enabled || !canEdit || isEmpBlocked}
                                 onChange={() => handleToggleAction(module.id, action)}
                                 className="h-3.5 w-3.5 rounded border-slate-300 text-primary-custom focus:ring-primary-custom disabled:opacity-30"
@@ -884,25 +992,48 @@ export default function RoleMatrix({
                           ))}
                         </tr>
                         {roleSubmenus.length > 0 && localModule.enabled && (
-                          roleSubmenus.map(sub => (
-                            <tr key={sub.id} className="bg-slate-50/30 border-l-4 border-l-primary-custom/20">
-                              <td className="px-12 py-2.5">
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(localModule.submenus[sub.id])}
-                                    disabled={!canEdit}
-                                    onChange={() => handleToggleSubmenu(module.id, sub.id)}
-                                    className="h-3 w-3 rounded border-slate-300 text-primary-custom focus:ring-primary-custom disabled:opacity-50"
-                                  />
-                                  <span className="text-[11px] font-semibold text-slate-600">{sub.name}</span>
-                                </div>
-                              </td>
-                              <td colSpan={7} className="px-3 py-2.5 text-[10px] text-slate-400">
-                                Submenu visibility
-                              </td>
-                            </tr>
-                          ))
+                          roleSubmenus.map(sub => {
+                            const subEnabled = Boolean(localModule.submenus[sub.id]);
+                            return (
+                              <tr key={sub.id} className="bg-slate-50/40 border-l-4 border-l-primary-custom/20">
+                                <td className="px-11 py-2">
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={subEnabled}
+                                      disabled={!canEdit || isEmpBlocked}
+                                      onChange={() => handleToggleSubmenu(module.id, sub.id)}
+                                      className="h-3 w-3 rounded border-slate-300 text-primary-custom focus:ring-primary-custom disabled:opacity-50"
+                                    />
+                                    <span className={`text-[11px] font-semibold ${subEnabled ? "text-slate-700" : "text-slate-400"}`}>
+                                      {sub.name}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="px-2.5 py-2 text-center text-[9px] font-bold uppercase text-slate-400">
+                                  Submenu
+                                </td>
+                                {actionList.map(action => {
+                                  const subActVal = getSubmenuActionPermission(localModule, sub.id, action);
+                                  const hasExplicit = localModule.submenuActions?.[sub.id]?.[action] !== undefined;
+                                  return (
+                                    <td key={action} className="px-2 py-2 text-center">
+                                      <input
+                                        type="checkbox"
+                                        checked={subEnabled && subActVal}
+                                        disabled={!canEdit || isEmpBlocked || (!subEnabled && action !== "view")}
+                                        onChange={() => handleToggleSubmenuAction(module.id, sub.id, action)}
+                                        title={`${sub.name} — ${action.toUpperCase()}${hasExplicit ? " (Custom)" : " (Inherited)"}`}
+                                        className={`h-3 w-3 rounded border-slate-300 focus:ring-primary-custom disabled:opacity-25 ${
+                                          hasExplicit ? "accent-emerald-600 text-emerald-600" : "text-primary-custom"
+                                        }`}
+                                      />
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })
                         )}
                       </React.Fragment>
                     );

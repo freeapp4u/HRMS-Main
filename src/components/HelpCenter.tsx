@@ -98,29 +98,34 @@ export default function HelpCenter({ onClose, companyName, logoUrl }: HelpCenter
               <div className="space-y-4">
                 <h3 className="text-lg font-bold text-slate-800 border-b pb-2">User Roles &amp; Access Permissions</h3>
                 <p className="text-sm">
-                  The system enforces secure, strict role-based access control. Only two specific roles exist:
+                  The system enforces strict role-based access control configured dynamically by your System Administrator across organizational roles:
                 </p>
                 <div className="space-y-3">
                   <div className="p-3.5 border border-l-4 border-l-[var(--primary-color)] rounded-r-lg bg-slate-50">
                     <h4 className="font-bold text-sm text-slate-800 flex items-center gap-2">
                       <span className="h-2 w-2 rounded-full bg-primary-custom"></span>
-                      Administrator (Full Access)
+                      Administrator (Full System Governance)
                     </h4>
                     <p className="text-xs text-slate-600 mt-1">
-                      Full administrative authorization. Able to manage system users (add, edit, toggle active status), 
-                      set up organizational profiles, configure custom branding color schemes, define public holidays, 
-                      and view global secure activity logs.
+                      Full administrative authorization to manage system users, roles &amp; permissions, organizational profiles, branding, public holidays, and audit logs.
                     </p>
                   </div>
                   <div className="p-3.5 border border-l-4 border-l-[var(--accent-color)] rounded-r-lg bg-slate-50">
                     <h4 className="font-bold text-sm text-slate-800 flex items-center gap-2">
                       <span className="h-2 w-2 rounded-full bg-accent-custom"></span>
-                      HR Officer (Operational Access)
+                      HR Officer, HR Manager, Department Head, Accountant &amp; Auditor
                     </h4>
                     <p className="text-xs text-slate-600 mt-1">
-                      Executes all daily operations. Can register and edit employees, configure active departments, 
-                      directly log and correct attendance entries, register employee leave schedules, and run operational reports. 
-                      Cannot access administrative setups or user tables.
+                      Scoped operational, financial, team supervision, and read-only audit access tailored by Administrator permission matrices.
+                    </p>
+                  </div>
+                  <div className="p-3.5 border border-l-4 border-l-emerald-600 rounded-r-lg bg-slate-50">
+                    <h4 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                      <span className="h-2 w-2 rounded-full bg-emerald-600"></span>
+                      Employee Self-Service (ESS)
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Secure self-service access strictly scoped to your own profile, attendance, leave requests, approved payslips, medical benefits, personal documents, notifications, and account security.
                     </p>
                   </div>
                 </div>
@@ -213,8 +218,8 @@ export default function HelpCenter({ onClose, companyName, logoUrl }: HelpCenter
                 <h3 className="text-lg font-bold text-slate-800 border-b pb-2">Frequently Asked Questions</h3>
                 <div className="space-y-3.5 text-xs">
                   <div>
-                    <h4 className="font-bold text-slate-800">Q: Can an employee log into this portal to request leaves?</h4>
-                    <p className="text-slate-600 mt-0.5">A: No. There is no self-service portal. The system is designed strictly for Administrator and HR Officer direct management.</p>
+                    <h4 className="font-bold text-slate-800">Q: Can an employee log into this portal to view payslips and request leaves?</h4>
+                    <p className="text-slate-600 mt-0.5">A: Yes. Verified employees linked to an active employee record can access Employee Self-Service (My Dashboard, My Profile, My Attendance, My Leave, My Payroll, Benefits &amp; Medical, My Documents, My Requests, and Notifications).</p>
                   </div>
                   <div>
                     <h4 className="font-bold text-slate-800">Q: How do we handle public holidays when calculating leave?</h4>

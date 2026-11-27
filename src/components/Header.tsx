@@ -14,6 +14,7 @@ interface HeaderProps {
   showHelpShortcut?: boolean;
   onMarkNotificationRead?: (notificationId: string) => void;
   onOpenNotifications?: () => void;
+  onNavigateToModule?: (moduleRoute: string) => void;
   onNavigateToProfile?: () => void;
   onLogout: () => void;
   onOpenHelp: () => void;
@@ -33,6 +34,7 @@ export default function Header({
   showHelpShortcut = true,
   onMarkNotificationRead,
   onOpenNotifications,
+  onNavigateToModule,
   onNavigateToProfile,
   onLogout,
   onOpenHelp,
@@ -230,7 +232,11 @@ export default function Header({
                             onMarkNotificationRead(n.id);
                           }
                           setNotifOpen(false);
-                          if (onOpenNotifications) onOpenNotifications();
+                          if (n.module === "payroll_payslips" && onNavigateToModule) {
+                            onNavigateToModule("payroll_payslips");
+                          } else if (onOpenNotifications) {
+                            onOpenNotifications();
+                          }
                         }}
                         className={`w-full text-left px-4 py-3 hover:bg-slate-50 border-b border-slate-50 last:border-0 transition-colors ${
                           !read ? "bg-amber-50/40" : ""

@@ -1,17 +1,19 @@
 import React, { useState, useMemo } from "react";
 import { 
-  Employee, Department, User, UserRole, CompanyConfig, ModulePermission,
+  ActionPermissions, Employee, Department, User, UserRole, CompanyConfig, ModulePermission,
   SalaryComponent, TaxConfiguration, PayrollPeriod, EmployeeSalaryStructure,
   PayrollRecord, Payslip, PayslipDistributionLog, PayrollApproval,
-  PayrollImportLog, PayrollSettings, TaxBracket, EmailActivityLog
+  PayrollImportLog, PayrollSettings, TaxBracket, EmailActivityLog,
+  SalaryAdjustmentRequest, SalaryAdjustmentType, SalaryAdjustmentDocument
 } from "../types";
+import SalaryAdjustmentPanel from "./payroll/SalaryAdjustmentPanel";
 import { 
   calculateEmployeePayrollRecord, calculateEmploymentIncomeTax, 
   generatePayrollCsvTemplate, parseCsvString, validatePayrollImportRows, 
   generateErrorCsvContent, DEFAULT_TAX_CONFIG 
 } from "../utils/payrollUtils";
 import { sendSystemEmail } from "../utils/emailService";
-import { getDepartmentHeadManagedDeptIds } from "../utils/rbacUtils";
+import { getDepartmentHeadManagedDeptIds, getSubmenuActionPermission } from "../utils/rbacUtils";
 import { 
   DollarSign, Calculator, Settings, Sliders, Layers, FileSpreadsheet, 
   Upload, Download, FileText, CheckCircle2, ShieldCheck, AlertTriangle, 
@@ -60,6 +62,7 @@ interface PayrollManagementProps {
   payrollApprovals: PayrollApproval[];
   payrollImportLogs: PayrollImportLog[];
   payrollSettings: PayrollSettings | null;
+  salaryAdjustments?: SalaryAdjustmentRequest[];
   // State Handlers
   onUpdateComponents: (components: SalaryComponent[]) => void;
   onUpdateTaxConfig: (config: TaxConfiguration) => void;
@@ -76,6 +79,25 @@ interface PayrollManagementProps {
   onDeletePeriod?: (id: string) => boolean;
   onDeleteRecord?: (id: string) => boolean;
   onDeletePayslip?: (id: string) => boolean;
+  onSaveSalaryAdjustment?: (input: {
+    existingRequest?: SalaryAdjustmentRequest | null;
+    employee: Employee;
+    departmentName: string;
+    currentBasicSalary: number;
+    proposedBasicSalary: number;
+    adjustmentType: SalaryAdjustmentType;
+    effectiveDate: string;
+    reason: string;
+    submitForApproval: boolean;
+    supportingDocuments?: SalaryAdjustmentDocument[];
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onReviewSalaryAdjustment?: (input: {
+    adjustment: SalaryAdjustmentRequest;
+    decision: "Approved" | "Rejected" | "Cancelled";
+    comments: string;
+  }) => Promise<{ ok: boolean; alreadyProcessed?: boolean; adjustment?: SalaryAdjustmentRequest; error?: string }>;
+  onRetrySalaryAdjustment?: (adjustment: SalaryAdjustmentRequest) => Promise<{ ok: boolean; error?: string }>;
+  onRunScheduledSalaryAdjustments?: () => Promise<{ appliedCount: number; failedCount: number }>;
   onLogAction: (module: string, action: string, record: string, details: string) => void;
 }
 
@@ -98,6 +120,7 @@ export default function PayrollManagement({
   payrollApprovals,
   payrollImportLogs,
   payrollSettings,
+  salaryAdjustments = [],
   onUpdateComponents,
   onUpdateTaxConfig,
   onUpdatePeriods,
@@ -113,9 +136,14 @@ export default function PayrollManagement({
   onDeletePeriod,
   onDeleteRecord,
   onDeletePayslip,
+  onSaveSalaryAdjustment,
+  onReviewSalaryAdjustment,
+  onRetrySalaryAdjustment,
+  onRunScheduledSalaryAdjustments,
   onLogAction
 }: PayrollManagementProps) {
   const toast = useToast();
+  const [preselectedAdjEmpId, setPreselectedAdjEmpId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     message: React.ReactNode;
@@ -124,11 +152,28 @@ export default function PayrollManagement({
     onConfirm: () => void;
   } | null>(null);
 
-  const canCreate = permissions ? permissions.actions.create : currentUser?.role !== "Auditor";
-  const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor";
+  const canCreate = permissions ? permissions.actions.create : currentUser?.role !== "Auditor" && currentUser?.role !== "Accountant";
+  const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor" && currentUser?.role !== "Accountant";
   const canDelete = permissions ? permissions.actions.delete : currentUser?.role === "Administrator";
   const canApprove = permissions ? permissions.actions.approve : currentUser?.role === "Administrator";
   const canExport = permissions ? permissions.actions.export : true;
+  const canPrint = permissions ? permissions.actions.print : canExport;
+  const canManage = permissions ? permissions.actions.manage : currentUser?.role === "Administrator";
+
+  const canSub = (action: keyof ActionPermissions, subId: string = activeSubTab): boolean => {
+    const fallbackMap: Record<keyof ActionPermissions, boolean> = {
+      view: true,
+      create: canCreate,
+      edit: canEdit,
+      delete: canDelete,
+      approve: canApprove,
+      export: canExport,
+      print: canPrint,
+      manage: canManage
+    };
+    if (!permissions) return fallbackMap[action];
+    return getSubmenuActionPermission(permissions, subId, action, fallbackMap[action]);
+  };
 
   const canViewSub = (subId: string) => {
     if (!permissions) {
@@ -141,7 +186,7 @@ export default function PayrollManagement({
     return permissions.submenus[subId] !== false;
   };
 
-  const payrollSubTabIds = ["dashboard", "config", "salary_setup", "processing", "approval", "payslips", "csv_import", "csv_export", "reports", "history"];
+  const payrollSubTabIds = ["dashboard", "config", "salary_setup", "salary_adjustments", "processing", "approval", "payslips", "csv_import", "csv_export", "reports", "history"];
 
   // Navigation Subtab state (dashboard, config, salary_setup, processing, approval, payslips, csv_import, csv_export, reports, history)
   const [activeSubTab, setActiveSubTab] = useState<string>(() => {
@@ -1747,7 +1792,7 @@ export default function PayrollManagement({
           subTag: "Statutory Rules & Components",
           description: "Define earnings, position allowances, deductions, calculation formulas, 7% Employee / 11% Employer pension rates, and Ethiopian progressive income tax brackets.",
           icon: Sliders,
-          actionButton: canCreate ? (
+          actionButton: canSub("create", "config") ? (
             <button
               onClick={handleOpenCompAdd}
               className="px-3.5 py-2 bg-primary-custom hover:opacity-95 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1763,7 +1808,7 @@ export default function PayrollManagement({
           subTag: "Employee Master Alignment",
           description: "Manage individual employee basic salaries, position allowances, transport, housing, and pension contribution status.",
           icon: Users,
-          actionButton: canCreate && canViewSub("csv_import") ? (
+          actionButton: canSub("create", "csv_import") && canViewSub("csv_import") ? (
             <button
               onClick={() => changeSubTab("csv_import")}
               className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1773,13 +1818,21 @@ export default function PayrollManagement({
             </button>
           ) : null
         };
+      case "salary_adjustments":
+        return {
+          title: "Salary Adjustments & Approval Workflow",
+          subTag: "Controlled Compensation Governance",
+          description: "Initiate, review, approve, or reject employee salary adjustments. Official salary and employee Payslip updates happen automatically only upon final approval.",
+          icon: TrendingUp,
+          actionButton: null
+        };
       case "processing":
         return {
           title: "Payroll Processing Engine",
           subTag: "Monthly Calculation Engine",
           description: "Run bulk monthly calculations across all active employees, review gross-to-net itemized deductions, and resolve variance warnings.",
           icon: Calculator,
-          actionButton: canCreate && selectedPeriod.status !== "Approved" && selectedPeriod.status !== "Locked" ? (
+          actionButton: canSub("create", "processing") && selectedPeriod.status !== "Approved" && selectedPeriod.status !== "Locked" ? (
             <button
               onClick={handleExecuteBulkCalculation}
               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1795,7 +1848,7 @@ export default function PayrollManagement({
           subTag: "Executive Governance",
           description: "Executive review and multi-tier period approval. Submit calculated period, record approval comments, and lock payroll registers.",
           icon: ShieldCheck,
-          actionButton: canApprove ? (
+          actionButton: canSub("approve", "approval") ? (
             <button
               onClick={() => setApprovalModalOpen(true)}
               className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1811,9 +1864,14 @@ export default function PayrollManagement({
           subTag: "Employee Statements",
           description: "Generate itemized payslips formatted for Ethiopian Reinsurance S.C., preview print statements, and dispatch bulk email notifications.",
           icon: FileText,
-          actionButton: selectedPayslip && canExport ? (
+          actionButton: selectedPayslip && canSub("print", "payslips") ? (
             <button
-              onClick={() => printStructuredReport(buildPayslipReportPayload(selectedPayslip), companyConfig || undefined)}
+              onClick={() => {
+                printStructuredReport(buildPayslipReportPayload(selectedPayslip), companyConfig || undefined);
+                if (currentUser?.role === "Accountant") {
+                  onLogAction("Payroll", "Print Payslip", selectedPayslip.payslipRefNo, `Accountant printed payslip for ${selectedPayslip.employeeName} (${selectedPayslip.payrollPeriodName})`);
+                }
+              }}
               className="px-3.5 py-2 bg-primary-custom text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
             >
               <Printer className="h-4 w-4 text-accent-custom" />
@@ -1827,7 +1885,7 @@ export default function PayrollManagement({
           subTag: "Data Ingestion",
           description: "Upload CSV employee salary files, validate row-level structures, inspect preview modal, and commit bulk updates.",
           icon: Upload,
-          actionButton: canExport ? (
+          actionButton: canSub("export", "csv_import") ? (
             <button
               onClick={handleDownloadCsvTemplate}
               className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1843,9 +1901,14 @@ export default function PayrollManagement({
           subTag: "Data Extraction",
           description: "Export monthly payroll calculations, employee salary structures, or tax registers to CSV/Excel files.",
           icon: Download,
-          actionButton: canExport ? (
+          actionButton: canSub("export", "csv_export") ? (
             <button
-              onClick={handleTriggerCsvExport}
+              onClick={() => {
+                handleTriggerCsvExport();
+                if (currentUser?.role === "Accountant") {
+                  onLogAction("Payroll", "Export Payroll CSV", selectedPeriod.periodName, `Accountant exported CSV for period ${selectedPeriod.periodName}`);
+                }
+              }}
               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
             >
               <Download className="h-4 w-4 text-white" />
@@ -1859,9 +1922,14 @@ export default function PayrollManagement({
           subTag: "Audit & Tax Statements",
           description: "Generate Ethiopian Income Tax (PIT) schedules, Pension filings, net disbursement lists, and variance audit reports.",
           icon: FileSpreadsheet,
-          actionButton: canExport ? (
+          actionButton: canSub("print", "reports") ? (
             <button
-              onClick={() => printStructuredReport(buildPayrollReportPayload(), companyConfig || undefined)}
+              onClick={() => {
+                printStructuredReport(buildPayrollReportPayload(), companyConfig || undefined);
+                if (currentUser?.role === "Accountant") {
+                  onLogAction("Payroll", "Print Statutory Report", selectedPeriod.periodName, `Accountant printed statutory payroll report for ${selectedPeriod.periodName}`);
+                }
+              }}
               className="px-3.5 py-2 bg-primary-custom text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
             >
               <Printer className="h-4 w-4 text-accent-custom" />
@@ -1875,9 +1943,14 @@ export default function PayrollManagement({
           subTag: "Historical Archive",
           description: "Historical record register of all closed, locked, and past payroll periods for Ethiopian Reinsurance S.C.",
           icon: History,
-          actionButton: canExport ? (
+          actionButton: canSub("export", "history") ? (
             <button
-              onClick={handleTriggerCsvExport}
+              onClick={() => {
+                handleTriggerCsvExport();
+                if (currentUser?.role === "Accountant") {
+                  onLogAction("Payroll", "Export Payroll History", selectedPeriod.periodName, `Accountant exported payroll history CSV for ${selectedPeriod.periodName}`);
+                }
+              }}
               className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
             >
               <Download className="h-4 w-4 text-accent-custom" />
@@ -1892,7 +1965,7 @@ export default function PayrollManagement({
           subTag: "Executive Overview",
           description: "Consolidated monthly salary metrics, gross payroll, employee tax liabilities, and statutory pension contributions for Ethiopian Reinsurance S.C.",
           icon: TrendingUp,
-          actionButton: (canCreate || canEdit) && canViewSub("processing") ? (
+          actionButton: (canSub("create", "processing") || canSub("edit", "processing")) && canViewSub("processing") ? (
             <button
               onClick={() => changeSubTab("processing")}
               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-all uppercase tracking-wider shrink-0"
@@ -1903,7 +1976,7 @@ export default function PayrollManagement({
           ) : null
         };
     }
-  }, [activeSubTab, canCreate, canEdit, canApprove, canExport, permissions, selectedPayslip, salaryComponents, selectedPeriod.status]);
+  }, [activeSubTab, canCreate, canEdit, canApprove, canExport, canPrint, permissions, selectedPayslip, salaryComponents, selectedPeriod.status, selectedPeriod.periodName, currentUser?.role]);
 
   const ScreenIconComp = screenMeta.icon;
 
@@ -2163,7 +2236,7 @@ export default function PayrollManagement({
                   <h3 className="text-xs font-extrabold text-slate-800 uppercase">Configurable Earnings &amp; Deductions</h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">Administrators can add, edit, or toggle components dynamically. Calculations reference these settings.</p>
                 </div>
-                {canCreate && (
+                {canSub("create", "config") && (
                   <button
                     onClick={handleOpenCompAdd}
                     className="px-3.5 py-1.5 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 flex items-center gap-1.5 shadow-2xs"
@@ -2219,9 +2292,9 @@ export default function PayrollManagement({
                           </span>
                         </td>
                         <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                          {(canEdit || canDelete) ? (
+                          {(canSub("edit", "config") || canSub("delete", "config")) ? (
                             <>
-                              {canEdit && (
+                              {canSub("edit", "config") && (
                                 <>
                                   <button
                                     onClick={() => handleOpenCompEdit(c)}
@@ -2239,7 +2312,7 @@ export default function PayrollManagement({
                                   </button>
                                 </>
                               )}
-                              {canDelete && (
+                              {canSub("delete", "config") && (
                                 <button
                                   onClick={() => {
                                     setConfirmAction({
@@ -2336,7 +2409,7 @@ export default function PayrollManagement({
                           setEePensionRate(Number(e.target.value));
                           setTaxErrors(prev => ({ ...prev, eePensionRate: "" }));
                         }}
-                        readOnly={!canEdit}
+                        readOnly={!canSub("edit", "config")}
                         className={fieldInputClass(Boolean(taxErrors.eePensionRate), "w-full px-3 py-1.5 border rounded-lg text-xs font-bold")}
                       />
                       <FormFieldError error={taxErrors.eePensionRate} />
@@ -2354,7 +2427,7 @@ export default function PayrollManagement({
                           setErPensionRate(Number(e.target.value));
                           setTaxErrors(prev => ({ ...prev, erPensionRate: "" }));
                         }}
-                        readOnly={!canEdit}
+                        readOnly={!canSub("edit", "config")}
                         className={fieldInputClass(Boolean(taxErrors.erPensionRate), "w-full px-3 py-1.5 border rounded-lg text-xs font-bold")}
                       />
                       <FormFieldError error={taxErrors.erPensionRate} />
@@ -2371,7 +2444,7 @@ export default function PayrollManagement({
                           setTransportCap(Number(e.target.value));
                           setTaxErrors(prev => ({ ...prev, transportCap: "" }));
                         }}
-                        readOnly={!canEdit}
+                        readOnly={!canSub("edit", "config")}
                         className={fieldInputClass(Boolean(taxErrors.transportCap), "w-full px-3 py-1.5 border rounded-lg text-xs font-bold")}
                       />
                       <FormFieldError error={taxErrors.transportCap} />
@@ -2379,7 +2452,7 @@ export default function PayrollManagement({
                     </div>
                   </div>
 
-                  {canEdit && (
+                  {canSub("edit", "config") && (
                     <div className="flex justify-end pt-2">
                       <button
                         type="submit"
@@ -2402,7 +2475,7 @@ export default function PayrollManagement({
                   <h3 className="text-xs font-extrabold text-slate-800 uppercase">Monthly Payroll Processing Periods</h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">Open, close, and lock payroll periods to govern calculation execution.</p>
                 </div>
-                {canCreate && (
+                {canSub("create", "config") && (
                   <button
                     onClick={handleOpenPeriodAdd}
                     className="px-3.5 py-1.5 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 flex items-center gap-1.5 shadow-2xs"
@@ -2443,9 +2516,9 @@ export default function PayrollManagement({
                         </td>
                         <td className="p-3 text-slate-500 font-medium">{p.createdBy}</td>
                         <td className="p-3 text-right">
-                          {(canEdit || canDelete) && (
+                          {(canSub("edit", "config") || canSub("delete", "config") || canSub("manage", "config")) && (
                             <div className="flex items-center gap-1 justify-end ml-auto">
-                              {canEdit && (
+                              {(canSub("edit", "config") || canSub("manage", "config")) && (
                                 <button
                                   onClick={() => handleTogglePeriodLock(p)}
                                   className="p-1 px-2 text-[10px] font-bold border rounded bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center gap-1"
@@ -2454,7 +2527,7 @@ export default function PayrollManagement({
                                   <span>{p.status === "Locked" ? "Unlock" : "Lock"}</span>
                                 </button>
                               )}
-                              {canDelete && (
+                              {canSub("delete", "config") && (
                                 <button
                                   onClick={() => {
                                     setConfirmAction({
@@ -2528,7 +2601,7 @@ export default function PayrollManagement({
               </select>
             </div>
 
-            {canEdit && (
+            {canSub("edit", "salary_setup") && (
               <button
                 onClick={() => {
                   setBulkErrors({});
@@ -2596,13 +2669,28 @@ export default function PayrollManagement({
                           {struct ? struct.effectiveDate : emp.hireDate}
                         </td>
                         <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
-                          {canEdit ? (
-                            <button
-                              onClick={() => handleOpenSalarySetup(emp)}
-                              className="p-1.5 text-xs font-bold bg-primary-custom hover:opacity-95 text-white rounded-lg inline-flex items-center gap-1 shadow-2xs"
-                            >
-                              <Edit className="h-3 w-3" /> Setup Salary
-                            </button>
+                          {canSub("edit", "salary_setup") ? (
+                            <>
+                              <button
+                                onClick={() => handleOpenSalarySetup(emp)}
+                                className="p-1.5 text-xs font-bold bg-primary-custom hover:opacity-95 text-white rounded-lg inline-flex items-center gap-1 shadow-2xs"
+                              >
+                                <Edit className="h-3 w-3" /> Setup Salary
+                              </button>
+                              {canViewSub("salary_adjustments") && canSub("create", "salary_adjustments") && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPreselectedAdjEmpId(emp.employeeId);
+                                    changeSubTab("salary_adjustments");
+                                  }}
+                                  className="p-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg inline-flex items-center gap-1 shadow-2xs"
+                                  title="Initiate formal salary adjustment request"
+                                >
+                                  <TrendingUp className="h-3 w-3" /> Request Adjustment
+                                </button>
+                              )}
+                            </>
                           ) : (
                             <span className="text-[10px] text-slate-400 italic">Read-Only</span>
                           )}
@@ -2628,6 +2716,39 @@ export default function PayrollManagement({
       )}
 
       {/* ========================================== */}
+      {/* SUBMENU 3B: SALARY ADJUSTMENTS WORKFLOW */}
+      {/* ========================================== */}
+      {activeSubTab === "salary_adjustments" && (
+        <SalaryAdjustmentPanel
+          employees={employees}
+          departments={departments}
+          salaryStructures={salaryStructures}
+          salaryAdjustments={salaryAdjustments}
+          currentUser={currentUser}
+          canCreate={canSub("create", "salary_adjustments")}
+          canEdit={canSub("edit", "salary_adjustments")}
+          canApprove={canSub("approve", "salary_adjustments")}
+          preselectedEmployeeId={preselectedAdjEmpId}
+          onClearPreselectedEmployee={() => setPreselectedAdjEmpId(null)}
+          onSaveAdjustment={
+            onSaveSalaryAdjustment ||
+            (async () => ({ ok: false, error: "Salary adjustment handler not configured." }))
+          }
+          onReviewAdjustment={
+            onReviewSalaryAdjustment ||
+            (async () => ({ ok: false, error: "Salary adjustment review handler not configured." }))
+          }
+          onRetryAdjustment={
+            onRetrySalaryAdjustment ||
+            (async () => ({ ok: false, error: "Retry handler not configured." }))
+          }
+          onRunScheduledAdjustments={
+            onRunScheduledSalaryAdjustments || (async () => ({ appliedCount: 0, failedCount: 0 }))
+          }
+        />
+      )}
+
+      {/* ========================================== */}
       {/* SUBMENU 4: PAYROLL PROCESSING */}
       {/* ========================================== */}
       {activeSubTab === "processing" && (
@@ -2645,9 +2766,9 @@ export default function PayrollManagement({
               </div>
             </div>
 
-            {(canCreate || canEdit) && selectedPeriod.status !== "Approved" && selectedPeriod.status !== "Locked" && (
+            {(canSub("create", "processing") || canSub("edit", "processing") || canSub("manage", "processing")) && selectedPeriod.status !== "Approved" && selectedPeriod.status !== "Locked" && (
               <div className="flex items-center gap-2">
-                {canCreate && (
+                {(canSub("create", "processing") || canSub("manage", "processing")) && (
                   <button
                     onClick={handleExecuteBulkCalculation}
                     className="px-3.5 py-1.5 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 flex items-center gap-1.5 shadow-2xs"
@@ -2719,7 +2840,7 @@ export default function PayrollManagement({
                           >
                             Breakdown
                           </button>
-                          {canDelete && (
+                          {canSub("delete", "processing") && (
                             <button
                               onClick={() => {
                                 setConfirmAction({
@@ -2802,7 +2923,7 @@ export default function PayrollManagement({
               </div>
             </div>
 
-            {canApprove && selectedPeriod.status !== "Approved" && (
+            {canSub("approve", "approval") && selectedPeriod.status !== "Approved" && (
               <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-3">
                 <h4 className="text-xs font-bold text-amber-900">Executive Approval Authorization</h4>
                 <div>
@@ -2855,7 +2976,7 @@ export default function PayrollManagement({
               </div>
             </div>
 
-            {(canCreate || canEdit) && (
+            {(canSub("create", "payslips") || canSub("edit", "payslips") || canSub("manage", "payslips")) && (
               <button
                 onClick={handleBulkSendPayslips}
                 className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs"
@@ -2908,12 +3029,17 @@ export default function PayrollManagement({
                         <td className="p-3 text-right font-extrabold text-emerald-700">{ps.netSalary.toLocaleString()} ETB</td>
                         <td className="p-3 text-center space-x-1 whitespace-nowrap">
                           <button
-                            onClick={() => setSelectedPayslip(ps)}
+                            onClick={() => {
+                              setSelectedPayslip(ps);
+                              if (currentUser?.role === "Accountant") {
+                                onLogAction("Payroll", "View Payslip", ps.payslipRefNo, `Accountant inspected payslip ${ps.payslipRefNo} (${ps.employeeName})`);
+                              }
+                            }}
                             className="p-1 px-2 text-[10px] font-bold bg-primary-custom text-white rounded hover:opacity-95"
                           >
-                            View / Print
+                            {canSub("print", "payslips") ? "View / Print" : "View"}
                           </button>
-                          {(canCreate || canEdit) && (
+                          {(canSub("create", "payslips") || canSub("edit", "payslips") || canSub("manage", "payslips")) && (
                             <button
                               onClick={() => handleSendSinglePayslipEmail(ps)}
                               className="p-1 text-slate-400 hover:text-emerald-600 hover:bg-slate-100 rounded inline-block"
@@ -2922,7 +3048,7 @@ export default function PayrollManagement({
                               <Mail className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          {canDelete && (
+                          {canSub("delete", "payslips") && (
                             <button
                               onClick={() => {
                                 setConfirmAction({
@@ -2987,7 +3113,7 @@ export default function PayrollManagement({
             </div>
 
             {/* Drag and drop Upload Box */}
-            {canCreate ? (
+            {canSub("create", "csv_import") ? (
               <div className="border-2 border-dashed border-slate-200 rounded-xl p-8 text-center bg-slate-50/50 space-y-3">
                 <Upload className="h-10 w-10 mx-auto text-sky-500" />
                 <p className="text-xs font-bold text-slate-700">Select or Drag CSV File for {selectedPeriod.periodName}</p>
@@ -3101,10 +3227,15 @@ export default function PayrollManagement({
                 </select>
               </div>
 
-              {canExport && (
+              {canSub("export", "csv_export") && (
                 <div className="pt-3 flex justify-end">
                   <button
-                    onClick={handleTriggerCsvExport}
+                    onClick={() => {
+                      handleTriggerCsvExport();
+                      if (currentUser?.role === "Accountant") {
+                        onLogAction("Payroll", "Export Payroll CSV", selectedPeriod.periodName, `Accountant exported Payroll CSV (${exportType})`);
+                      }
+                    }}
                     className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg flex items-center gap-1.5 shadow-2xs"
                   >
                     <Download className="h-4 w-4" /> Download Export CSV File
@@ -3121,6 +3252,8 @@ export default function PayrollManagement({
       {/* ========================================== */}
       {activeSubTab === "reports" && (() => {
         const payrollReportPayload = buildPayrollReportPayload();
+        const canPrintReports = canSub("print", "reports");
+        const canExportReports = canSub("export", "reports");
         return (
           <div className="space-y-6 animate-in fade-in duration-200">
             <div className="bg-white p-6 border rounded-xl shadow-2xs space-y-4">
@@ -3132,25 +3265,46 @@ export default function PayrollManagement({
                   <h3 className="text-xs font-extrabold text-slate-800 uppercase">Ethio-Re Statutory Payroll Reports Center</h3>
                 </div>
 
-                {canExport && (
+                {(canPrintReports || canExportReports) && (
                   <div className="flex flex-wrap items-center gap-2">
-                    <ReportPrintButton
-                      printData={buildPayrollReportPayload}
-                      companyConfig={companyConfig || undefined}
-                      label="Print"
-                    />
-                    <ReportPDFExportButton
-                      reportData={buildPayrollReportPayload}
-                      companyConfig={companyConfig || undefined}
-                      label="Export PDF"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleExportReportExcel}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-colors whitespace-nowrap"
-                    >
-                      <Download className="h-3.5 w-3.5" /> Export Excel
-                    </button>
+                    {canPrintReports && (
+                      <ReportPrintButton
+                        printData={buildPayrollReportPayload}
+                        companyConfig={companyConfig || undefined}
+                        label="Print"
+                        onPrint={() => {
+                          if (currentUser?.role === "Accountant") {
+                            onLogAction("Payroll", "Print Payroll Report", reportType, `Accountant printed payroll report (${reportType})`);
+                          }
+                        }}
+                      />
+                    )}
+                    {canExportReports && (
+                      <>
+                        <ReportPDFExportButton
+                          reportData={buildPayrollReportPayload}
+                          companyConfig={companyConfig || undefined}
+                          label="Export PDF"
+                          onExport={() => {
+                            if (currentUser?.role === "Accountant") {
+                              onLogAction("Payroll", "Export Payroll PDF", reportType, `Accountant exported payroll report PDF (${reportType})`);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleExportReportExcel();
+                            if (currentUser?.role === "Accountant") {
+                              onLogAction("Payroll", "Export Payroll Excel", reportType, `Accountant exported payroll report CSV/Excel (${reportType})`);
+                            }
+                          }}
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 shadow-2xs transition-colors whitespace-nowrap"
+                        >
+                          <Download className="h-3.5 w-3.5" /> Export Excel
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -3288,18 +3442,22 @@ export default function PayrollManagement({
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5">Archive of all approved and closed monthly payroll periods.</p>
             </div>
-            {canExport && (
+            {(canSub("print", "history") || canSub("export", "history")) && (
               <div className="flex flex-wrap items-center gap-2">
-                <ReportPrintButton
-                  printData={buildPayrollHistoryPayload}
-                  companyConfig={companyConfig || undefined}
-                  label="Print"
-                />
-                <ReportPDFExportButton
-                  reportData={buildPayrollHistoryPayload}
-                  companyConfig={companyConfig || undefined}
-                  label="Export PDF"
-                />
+                {canSub("print", "history") && (
+                  <ReportPrintButton
+                    printData={buildPayrollHistoryPayload}
+                    companyConfig={companyConfig || undefined}
+                    label="Print"
+                  />
+                )}
+                {canSub("export", "history") && (
+                  <ReportPDFExportButton
+                    reportData={buildPayrollHistoryPayload}
+                    companyConfig={companyConfig || undefined}
+                    label="Export PDF"
+                  />
+                )}
               </div>
             )}
           </div>
@@ -3922,20 +4080,34 @@ export default function PayrollManagement({
 
             <div className="p-4 bg-slate-50 border-t flex flex-wrap justify-between items-center gap-2 shrink-0">
               <span className="text-[10px] text-slate-400 font-bold">Generated: {selectedPayslip.generatedDate}</span>
-              {canExport && (
+              {(canSub("print", "payslips") || canSub("export", "payslips")) && (
                 <div className="flex flex-wrap gap-2">
-                  <ReportPrintButton
-                    printData={() => buildPayslipReportPayload(selectedPayslip)}
-                    companyConfig={companyConfig || undefined}
-                    orientation="portrait"
-                    label="Print"
-                  />
-                  <ReportPDFExportButton
-                    reportData={() => buildPayslipReportPayload(selectedPayslip)}
-                    companyConfig={companyConfig || undefined}
-                    orientation="portrait"
-                    label="Export PDF"
-                  />
+                  {canSub("print", "payslips") && (
+                    <ReportPrintButton
+                      printData={() => buildPayslipReportPayload(selectedPayslip)}
+                      companyConfig={companyConfig || undefined}
+                      orientation="portrait"
+                      label="Print"
+                      onPrint={() => {
+                        if (currentUser?.role === "Accountant") {
+                          onLogAction("Payroll", "Print Payslip", selectedPayslip.payslipRefNo, `Accountant printed payslip ${selectedPayslip.payslipRefNo}`);
+                        }
+                      }}
+                    />
+                  )}
+                  {canSub("export", "payslips") && (
+                    <ReportPDFExportButton
+                      reportData={() => buildPayslipReportPayload(selectedPayslip)}
+                      companyConfig={companyConfig || undefined}
+                      orientation="portrait"
+                      label="Export PDF"
+                      onExport={() => {
+                        if (currentUser?.role === "Accountant") {
+                          onLogAction("Payroll", "Export Payslip PDF", selectedPayslip.payslipRefNo, `Accountant exported payslip PDF ${selectedPayslip.payslipRefNo}`);
+                        }
+                      }}
+                    />
+                  )}
                 </div>
               )}
             </div>

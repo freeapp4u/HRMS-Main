@@ -25,6 +25,7 @@ import {
   Bell,
   UserCog,
   LogOut,
+  Award,
 } from "lucide-react";
 import { useState, useEffect, useMemo } from "react";
 import { RolePermissions, User } from "../types";
@@ -73,6 +74,7 @@ const IconMap: { [key: string]: any } = {
   Bell,
   UserCog,
   LogOut,
+  Award,
 };
 
 export default function Sidebar({
@@ -159,7 +161,7 @@ export default function Sidebar({
   };
 
   const filteredModules = orderedModules.filter((module) => {
-    if (isEmployee && (EMPLOYEE_BLOCKED_ADMIN_MODULES.has(module.id) || module.id === "medical" || module.id === "help")) {
+    if (isEmployee && EMPLOYEE_BLOCKED_ADMIN_MODULES.has(module.id)) {
       return false;
     }
     const canViewModule = hasPermission(rolePermissions, module.id, "view");

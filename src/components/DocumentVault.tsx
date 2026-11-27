@@ -19,6 +19,7 @@ import {
   deleteFileFromStorage,
   listStorageFolderFiles,
   StorageDocumentItem,
+  FIREBASE_STORAGE_BUCKET,
 } from "../firebase";
 import { syncRecordToFirestore, deleteRecordFromFirestore } from "../firebaseSync";
 import {
@@ -320,7 +321,7 @@ export default function DocumentVault({
           <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
           <div className="flex flex-col">
             <span className="text-[10px] font-bold text-emerald-700">Firebase Storage Active</span>
-            <span className="text-[10px] font-mono text-slate-500">hrms-main-2d0ac.firebasestorage.app</span>
+            <span className="text-[10px] font-mono text-slate-500">{FIREBASE_STORAGE_BUCKET}</span>
           </div>
         </div>
       </div>

@@ -19,21 +19,21 @@ service firebase.storage {
     function isStaff() {
       return isBootstrapAdmin() || (
         isSignedIn() &&
-        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) &&
-        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role in ['Administrator', 'HR Officer']
+        firestore.exists(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)) &&
+        firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.role in ['Administrator', 'HR Officer', 'HR Manager']
       );
     }
 
     function isAuditor() {
       return isSignedIn() &&
-        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) &&
-        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'Auditor';
+        firestore.exists(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)) &&
+        firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.role == 'Auditor';
     }
 
     function isOwnEmployeeFolder(employeeId) {
       return isSignedIn() &&
-        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) &&
-        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.employeeId == employeeId;
+        firestore.exists(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)) &&
+        firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.employeeId == employeeId;
     }
 
     function isWithinSizeLimit() {
@@ -67,6 +67,20 @@ service firebase.storage {
     }
 
     match /employee_documents/{employeeId}/{allPaths=**} {
+      allow read: if isStaff() || isAuditor() || isOwnEmployeeFolder(employeeId);
+      allow write: if isStaff() && isWithinSizeLimit();
+    }
+
+    // Employee profile photographs scoped by employeeId
+    match /employee_photos/{employeeId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isStaff() &&
+        isWithinSizeLimit() &&
+        (request.resource == null || request.resource.contentType.matches('image/.*'));
+    }
+
+    // Salary adjustment supporting documents scoped by employeeId
+    match /salary_adjustments/{employeeId}/{allPaths=**} {
       allow read: if isStaff() || isAuditor() || isOwnEmployeeFolder(employeeId);
       allow write: if isStaff() && isWithinSizeLimit();
     }

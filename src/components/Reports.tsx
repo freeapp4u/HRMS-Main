@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
-import { Employee, Department, LeaveRecord, AttendanceRecord, ActivityLog, CompanyConfig, User, ModulePermission } from "../types";
-import { getDepartmentHeadManagedDeptIds } from "../utils/rbacUtils";
+import { ActionPermissions, Employee, Department, LeaveRecord, AttendanceRecord, ActivityLog, CompanyConfig, User, ModulePermission, RolePermissions } from "../types";
+import { getDepartmentHeadManagedDeptIds, getSubmenuActionPermission, isAccountantLimitedEmployeeView } from "../utils/rbacUtils";
 import { formatReportDateTime, ReportExportPayload } from "../utils/reportBranding";
 import CompanyReportHeader from "./reports/CompanyReportHeader";
 import ReportPrintButton from "./reports/ReportPrintButton";
@@ -20,6 +20,8 @@ interface ReportsProps {
   currentUser: User | null;
   initialSubTab?: string;
   permissions?: ModulePermission;
+  rolePermissions?: RolePermissions;
+  onLogAction?: (module: string, action: string, record: string, details: string) => void;
 }
 
 export default function Reports({
@@ -31,9 +33,14 @@ export default function Reports({
   config,
   currentUser,
   initialSubTab,
-  permissions
+  permissions,
+  rolePermissions,
+  onLogAction
 }: ReportsProps) {
   const canExport = permissions ? permissions.actions.export : true;
+  const canPrint = permissions ? permissions.actions.print : canExport;
+  const empPerm = rolePermissions?.modulePermissions?.employees;
+  const limitedEmpDirView = isAccountantLimitedEmployeeView(currentUser, empPerm);
   const canViewSub = (subId: string) => {
     if (!permissions) {
       if (subId === "audit") return currentUser?.role === "Administrator" || currentUser?.role === "Auditor";
@@ -60,6 +67,14 @@ export default function Reports({
       setActiveReportTab(allowedSubTabs[0]);
     }
   }, [initialSubTab, permissions]);
+
+  const canSubAction = (action: keyof ActionPermissions, subId: string = activeReportTab): boolean => {
+    if (!permissions) return action === "export" ? canExport : action === "print" ? canPrint : true;
+    const fallback = action === "print" ? canPrint : action === "export" ? canExport : true;
+    return getSubmenuActionPermission(permissions, subId, action, fallback);
+  };
+  const canSubExport = canSubAction("export");
+  const canSubPrint = canSubAction("print");
 
   // --- Role-based data scoping ---
   const isEmployee = currentUser?.role === "Employee" || permissions?.dataScope === "own";
@@ -459,7 +474,7 @@ export default function Reports({
         { header: "Position" },
         { header: "Date of Joining" },
         { header: "Status", align: "center" },
-        { header: "Phone" }
+        { header: limitedEmpDirView ? "Work Email" : "Phone" }
       ],
       rows: filteredEmployees.map(emp => {
         const deptObj = departments.find(d => d.id === emp.departmentId);
@@ -470,7 +485,7 @@ export default function Reports({
           emp.position || "-",
           emp.hireDate,
           emp.status,
-          emp.phoneNumber || "-"
+          limitedEmpDirView ? (emp.email || "-") : (emp.phoneNumber || "-")
         ];
       }),
       totalsRow: [
@@ -488,14 +503,23 @@ export default function Reports({
 
   // --- CSV / Excel Export ---
   const handleExportCSV = () => {
+    if (!canSubExport) return;
     let csvContent = "data:text/csv;charset=utf-8,";
 
     if (activeReportTab === "directory") {
-      csvContent += "Employee ID,Full Name,Email,Phone,Department,Position,Hire Date,Status,Birth Date\r\n";
-      filteredEmployees.forEach(e => {
-        const dName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
-        csvContent += `"${e.employeeId}","${e.fullName}","${e.email}","${e.phoneNumber}","${dName}","${e.position}","${e.hireDate}","${e.status}","${e.dob}"\r\n`;
-      });
+      if (limitedEmpDirView) {
+        csvContent += "Employee ID,Full Name,Email,Department,Position,Hire Date,Status\r\n";
+        filteredEmployees.forEach(e => {
+          const dName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
+          csvContent += `"${e.employeeId}","${e.fullName}","${e.email}","${dName}","${e.position}","${e.hireDate}","${e.status}"\r\n`;
+        });
+      } else {
+        csvContent += "Employee ID,Full Name,Email,Phone,Department,Position,Hire Date,Status,Birth Date\r\n";
+        filteredEmployees.forEach(e => {
+          const dName = departments.find(d => d.id === e.departmentId)?.name || e.departmentId;
+          csvContent += `"${e.employeeId}","${e.fullName}","${e.email}","${e.phoneNumber}","${dName}","${e.position}","${e.hireDate}","${e.status}","${e.dob}"\r\n`;
+        });
+      }
     } else if (activeReportTab === "statistics") {
       csvContent += "Department Code,Department Name,Status,Active Staff,Inactive Staff,Total Staff,Share %\r\n";
       departmentStats.forEach(d => {
@@ -527,6 +551,9 @@ export default function Reports({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    if (currentUser?.role === "Accountant" && onLogAction) {
+      onLogAction("Reports", "Export Excel Report", activeReportTab, `Accountant exported ${activeReportTab} report to CSV/Excel`);
+    }
   };
 
   return (
@@ -577,27 +604,43 @@ export default function Reports({
         })()}
 
         {/* Consistent Report Toolbar: Print | Export PDF | Export Excel */}
-        {canExport && (
+        {(canSubPrint || canSubExport) && (
           <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-end">
-            <ReportPrintButton
-              printData={buildActiveReportPayload}
-              companyConfig={config}
-              id="btn-reports-print"
-            />
-            <ReportPDFExportButton
-              reportData={buildActiveReportPayload}
-              companyConfig={config}
-              id="btn-reports-pdf"
-            />
-            <button
-              type="button"
-              onClick={handleExportCSV}
-              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center justify-center gap-1.5 shadow-2xs transition-colors whitespace-nowrap"
-              id="btn-reports-excel"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span>Export Excel</span>
-            </button>
+            {canSubPrint && (
+              <ReportPrintButton
+                printData={buildActiveReportPayload}
+                companyConfig={config}
+                id="btn-reports-print"
+                onPrint={() => {
+                  if (currentUser?.role === "Accountant" && onLogAction) {
+                    onLogAction("Reports", "Print Report", activeReportTab, `Accountant printed ${activeReportTab} report`);
+                  }
+                }}
+              />
+            )}
+            {canSubExport && (
+              <>
+                <ReportPDFExportButton
+                  reportData={buildActiveReportPayload}
+                  companyConfig={config}
+                  id="btn-reports-pdf"
+                  onExport={() => {
+                    if (currentUser?.role === "Accountant" && onLogAction) {
+                      onLogAction("Reports", "Export PDF Report", activeReportTab, `Accountant exported ${activeReportTab} report to PDF`);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={handleExportCSV}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center justify-center gap-1.5 shadow-2xs transition-colors whitespace-nowrap"
+                  id="btn-reports-excel"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Export Excel</span>
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -686,7 +729,7 @@ export default function Reports({
                     <th className="px-4 py-2 border-r">Position</th>
                     <th className="px-4 py-2 border-r">Date of Joining</th>
                     <th className="px-4 py-2 border-r">Status</th>
-                    <th className="px-4 py-2">Phone</th>
+                    <th className="px-4 py-2">{limitedEmpDirView ? "Work Email" : "Phone"}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y text-slate-800 font-medium">
@@ -711,7 +754,7 @@ export default function Reports({
                               {emp.status}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5">{emp.phoneNumber || "-"}</td>
+                          <td className="px-4 py-2.5">{limitedEmpDirView ? (emp.email || "-") : (emp.phoneNumber || "-")}</td>
                         </tr>
                       );
                     })

@@ -3,12 +3,14 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Default deny safety net
+    // 1. Default deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Core helper functions
+    // =========================================================================
+    // Core Identity, Verification & Sanitization Helpers
+    // =========================================================================
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -29,13 +31,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrapAdmin() {
-      return isEmailVerified() &&
+    function isBootstrapAdminEmail() {
+      return isSignedIn() &&
         request.auth.token.email != null &&
         request.auth.token.email.lower() in [
           'contactesfaye@gmail.com',
           'tesfayeteklufeyissa@gmail.com'
         ];
+    }
+
+    function isBootstrapAdmin() {
+      return isEmailVerified() && isBootstrapAdminEmail();
     }
 
     function userDocExists() {
@@ -46,35 +52,302 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isAdmin() {
-      return isBootstrapAdmin() || (isEmailVerified() && userDocExists() && getUserData().role == 'Administrator');
+    function isAccountActive() {
+      return !userDocExists() || !(getUserData().status in ['Inactive', 'Suspended']);
     }
 
-    function isHROfficer() {
-      return isAdmin() || (isEmailVerified() && userDocExists() && getUserData().role == 'HR Officer');
+    function isVerifiedActive() {
+      return isEmailVerified() && isAccountActive();
+    }
+
+    function hasRole(roleName) {
+      return isVerifiedActive() && userDocExists() && getUserData().role == roleName;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || hasRole('Administrator');
     }
 
     function isAuditor() {
-      return isEmailVerified() && userDocExists() && getUserData().role == 'Auditor';
-    }
-
-    function isDepartmentHead() {
-      return isEmailVerified() && userDocExists() && getUserData().role == 'Department Head';
+      return hasRole('Auditor');
     }
 
     function isEmployee() {
-      return isEmailVerified() && userDocExists() && getUserData().role == 'Employee';
+      return hasRole('Employee');
     }
 
     function isStaff() {
-      return isHROfficer() || isAdmin();
+      return isAdmin() || (
+        isVerifiedActive() &&
+        userDocExists() &&
+        getUserData().role in ['HR Officer', 'HR Manager']
+      );
+    }
+
+    // Normalize role names with spaces (e.g. "HR Officer" -> "HR_Officer", "Department Head" -> "Department_Head")
+    // to match Firestore document IDs written by syncRecordToFirestore.
+    function normalizeRoleDocId(roleId) {
+      return roleId.replace('[^a-zA-Z0-9_\\-]', '_');
+    }
+
+    function rolePermExists(roleDocId) {
+      return exists(/databases/$(database)/documents/role_permissions/$(roleDocId));
+    }
+
+    function getRolePermData(roleDocId) {
+      return get(/databases/$(database)/documents/role_permissions/$(roleDocId)).data;
+    }
+
+    function isRoleActive(roleDocId) {
+      return !exists(/databases/$(database)/documents/roles/$(roleDocId)) ||
+        get(/databases/$(database)/documents/roles/$(roleDocId)).data.status == 'Active';
+    }
+
+    // User permission override checks (only called after userDocExists() verified)
+    function isOverrideModuleDisabled(modId) {
+      return getUserData().get('permissionOverrides', null) is map &&
+        getUserData().permissionOverrides.get(modId, null) is map &&
+        getUserData().permissionOverrides[modId].get('enabled', true) == false;
+    }
+
+    function isOverrideActionDisabled(modId, actionKey) {
+      return getUserData().get('permissionOverrides', null) is map &&
+        getUserData().permissionOverrides.get(modId, null) is map &&
+        getUserData().permissionOverrides[modId].get('actions', null) is map &&
+        getUserData().permissionOverrides[modId].actions.get(actionKey, true) == false;
+    }
+
+    function isOverrideSubmenuDisabled(modId, subId) {
+      return getUserData().get('permissionOverrides', null) is map &&
+        getUserData().permissionOverrides.get(modId, null) is map &&
+        getUserData().permissionOverrides[modId].get('submenus', null) is map &&
+        getUserData().permissionOverrides[modId].submenus.get(subId, true) == false;
+    }
+
+    function hasUserOverrideAction(modId, actionKey) {
+      return 'permissionOverrides' in getUserData() &&
+        getUserData().permissionOverrides is map &&
+        modId in getUserData().permissionOverrides &&
+        getUserData().permissionOverrides[modId] is map &&
+        'actions' in getUserData().permissionOverrides[modId] &&
+        getUserData().permissionOverrides[modId].actions is map &&
+        actionKey in getUserData().permissionOverrides[modId].actions &&
+        getUserData().permissionOverrides[modId].actions[actionKey] == true;
+    }
+
+    function hasUserOverrideSubmenuAction(modId, subId, actionKey) {
+      return 'permissionOverrides' in getUserData() &&
+        getUserData().permissionOverrides is map &&
+        modId in getUserData().permissionOverrides &&
+        getUserData().permissionOverrides[modId] is map &&
+        (
+          (
+            'submenuActions' in getUserData().permissionOverrides[modId] &&
+            getUserData().permissionOverrides[modId].submenuActions is map &&
+            subId in getUserData().permissionOverrides[modId].submenuActions &&
+            getUserData().permissionOverrides[modId].submenuActions[subId] is map &&
+            actionKey in getUserData().permissionOverrides[modId].submenuActions[subId] &&
+            getUserData().permissionOverrides[modId].submenuActions[subId][actionKey] == true
+          ) ||
+          (
+            (!('submenuActions' in getUserData().permissionOverrides[modId]) ||
+             !(subId in getUserData().permissionOverrides[modId].submenuActions) ||
+             !(actionKey in getUserData().permissionOverrides[modId].submenuActions[subId])) &&
+            hasUserOverrideAction(modId, actionKey)
+          )
+        );
+    }
+
+    // Dynamic role_permissions lookup for any role
+    function hasRoleModuleAction(roleDocId, modId, actionKey) {
+      return isRoleActive(roleDocId) &&
+        rolePermExists(roleDocId) &&
+        'modulePermissions' in getRolePermData(roleDocId) &&
+        getRolePermData(roleDocId).modulePermissions is map &&
+        modId in getRolePermData(roleDocId).modulePermissions &&
+        getRolePermData(roleDocId).modulePermissions[modId].enabled == true &&
+        'actions' in getRolePermData(roleDocId).modulePermissions[modId] &&
+        getRolePermData(roleDocId).modulePermissions[modId].actions[actionKey] == true;
+    }
+
+    function hasRoleSubmenuAction(roleDocId, modId, subId, actionKey) {
+      return isRoleActive(roleDocId) &&
+        rolePermExists(roleDocId) &&
+        'modulePermissions' in getRolePermData(roleDocId) &&
+        getRolePermData(roleDocId).modulePermissions is map &&
+        modId in getRolePermData(roleDocId).modulePermissions &&
+        getRolePermData(roleDocId).modulePermissions[modId].enabled == true &&
+        (
+          !('submenus' in getRolePermData(roleDocId).modulePermissions[modId]) ||
+          !(subId in getRolePermData(roleDocId).modulePermissions[modId].submenus) ||
+          getRolePermData(roleDocId).modulePermissions[modId].submenus[subId] == true
+        ) &&
+        (
+          (
+            'submenuActions' in getRolePermData(roleDocId).modulePermissions[modId] &&
+            getRolePermData(roleDocId).modulePermissions[modId].submenuActions is map &&
+            subId in getRolePermData(roleDocId).modulePermissions[modId].submenuActions &&
+            getRolePermData(roleDocId).modulePermissions[modId].submenuActions[subId] is map &&
+            actionKey in getRolePermData(roleDocId).modulePermissions[modId].submenuActions[subId]
+          )
+            ? getRolePermData(roleDocId).modulePermissions[modId].submenuActions[subId][actionKey] == true
+            : getRolePermData(roleDocId).modulePermissions[modId].actions[actionKey] == true
+        );
+    }
+
+    // System role baseline defaults when role_permissions/{roleDocId} has not been seeded in Firestore yet
+    function hasDefaultSystemModulePerm(roleName, modId, actionKey) {
+      return (
+        (roleName == 'HR Officer' && (
+          (modId in ['employees', 'leaves', 'attendance', 'medical', 'training', 'documents', 'notifications'] &&
+            actionKey in ['view', 'create', 'edit', 'delete', 'approve', 'export', 'print', 'manage']) ||
+          (modId in ['departments', 'requests'] &&
+            actionKey in ['view', 'create', 'edit', 'approve', 'export', 'print', 'manage']) ||
+          (modId == 'payroll' &&
+            actionKey in ['view', 'create', 'edit', 'approve', 'export', 'print', 'manage']) ||
+          (modId == 'reports' && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['dashboard', 'help'] && actionKey == 'view')
+        )) ||
+        (roleName == 'HR Manager' && (
+          (modId in ['employees', 'departments', 'leaves', 'attendance', 'medical', 'training', 'payroll', 'documents', 'requests', 'notifications'] &&
+            actionKey in ['view', 'create', 'edit', 'delete', 'approve', 'export', 'print', 'manage']) ||
+          (modId == 'reports' && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['dashboard', 'help'] && actionKey == 'view')
+        )) ||
+        (roleName == 'Department Head' && (
+          (modId in ['employees', 'reports'] && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['departments', 'payroll', 'documents', 'dashboard', 'help'] && actionKey == 'view') ||
+          (modId == 'leaves' && actionKey in ['view', 'export', 'print']) ||
+          (modId == 'attendance' && actionKey in ['view', 'approve', 'export', 'print']) ||
+          (modId == 'medical' && actionKey in ['view', 'create']) ||
+          (modId == 'training' && actionKey in ['view', 'create', 'approve', 'export', 'print']) ||
+          (modId == 'requests' && actionKey in ['view', 'create', 'edit']) ||
+          (modId == 'notifications' && actionKey in ['view', 'edit'])
+        )) ||
+        (roleName == 'Auditor' && (
+          modId in ['dashboard', 'employees', 'departments', 'leaves', 'attendance', 'medical', 'training', 'payroll', 'documents', 'requests', 'notifications', 'reports', 'settings', 'help'] &&
+          actionKey in ['view', 'export', 'print']
+        )) ||
+        (roleName == 'Accountant' && (
+          (modId in ['dashboard', 'employees', 'payroll', 'notifications'] && actionKey == 'view') ||
+          (modId == 'reports' && actionKey in ['view', 'export', 'print']) ||
+          (modId == 'account' && actionKey in ['view', 'edit'])
+        )) ||
+        (roleName == 'Employee' && (
+          (modId in ['dashboard', 'employees', 'attendance', 'leaves', 'medical', 'training', 'help'] && actionKey == 'view') ||
+          (modId == 'requests' && actionKey in ['view', 'create', 'edit']) ||
+          (modId in ['payroll', 'documents'] && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['notifications', 'account'] && actionKey in ['view', 'edit'])
+        ))
+      );
+    }
+
+    function hasDefaultSystemSubmenuPerm(roleName, modId, subId, actionKey) {
+      return (
+        (roleName == 'HR Officer' &&
+          !(modId == 'payroll' && subId == 'config') &&
+          !(modId == 'leaves' && subId == 'config') &&
+          !(modId == 'reports' && subId == 'audit') && (
+            (modId in ['employees', 'leaves', 'attendance', 'medical', 'training', 'documents', 'notifications', 'departments', 'requests', 'payroll'] &&
+              actionKey in ['view', 'create', 'edit', 'delete', 'approve', 'export', 'print', 'manage']) ||
+            (modId == 'reports' && actionKey in ['view', 'export', 'print']) ||
+            (modId in ['dashboard', 'help'] && actionKey == 'view')
+          )) ||
+        (roleName == 'HR Manager' && (
+          (modId in ['employees', 'departments', 'leaves', 'attendance', 'medical', 'training', 'payroll', 'documents', 'requests', 'notifications'] &&
+            actionKey in ['view', 'create', 'edit', 'delete', 'approve', 'export', 'print', 'manage']) ||
+          (modId == 'reports' && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['dashboard', 'help'] && actionKey == 'view')
+        )) ||
+        (roleName == 'Department Head' && (
+          (modId == 'employees' && subId == 'directory' && actionKey in ['view', 'export', 'print']) ||
+          (modId == 'leaves' && !(subId in ['config', 'register', 'adjustments', 'carry_over', 'reconciliation', 'import']) && actionKey in ['view', 'export', 'print']) ||
+          (modId == 'payroll' && subId in ['dashboard', 'payslips'] && actionKey == 'view') ||
+          (modId == 'medical' && subId in ['dashboard', 'claims', 'family'] && actionKey in ['view', 'create']) ||
+          (modId == 'training' && actionKey in ['view', 'create', 'approve', 'export', 'print']) ||
+          (modId == 'requests' && subId in ['submit', 'my_requests', 'status'] && actionKey in ['view', 'create', 'edit']) ||
+          (modId == 'notifications' && subId in ['personal', 'announcements'] && actionKey in ['view', 'edit']) ||
+          (modId == 'reports' && subId in ['directory', 'statistics', 'leaves', 'attendance'] && actionKey in ['view', 'export', 'print'])
+        )) ||
+        (roleName == 'Auditor' && actionKey in ['view', 'export', 'print']) ||
+        (roleName == 'Accountant' && (
+          (modId == 'payroll' && subId in ['dashboard', 'payslips', 'reports'] && actionKey == 'view') ||
+          (modId == 'payroll' && subId == 'reports' && actionKey in ['export', 'print']) ||
+          (modId == 'reports' && subId in ['directory', 'statistics'] && actionKey in ['view', 'export', 'print']) ||
+          (modId == 'employees' && subId == 'directory' && actionKey == 'view') ||
+          (modId == 'notifications' && subId in ['personal', 'announcements'] && actionKey == 'view')
+        )) ||
+        (roleName == 'Employee' && (
+          (modId == 'leaves' && subId in ['balances', 'history'] && actionKey == 'view') ||
+          (modId == 'medical' && subId in ['dashboard', 'claims', 'family', 'insurance_welfare', 'reimbursement_request'] && actionKey == 'view') ||
+          (modId == 'training' && subId in ['training_history', 'certificates', 'evaluations', 'development_plans', 'training_requests'] && actionKey == 'view') ||
+          (modId == 'requests' && subId != 'review_queue' && actionKey in ['view', 'create', 'edit']) ||
+          (modId in ['dashboard', 'employees', 'attendance', 'help'] && actionKey == 'view') ||
+          (modId in ['payroll', 'documents'] && actionKey in ['view', 'export', 'print']) ||
+          (modId in ['notifications', 'account'] && actionKey in ['view', 'edit'])
+        ))
+      );
+    }
+
+    function matchesLegacyEssGap(permData, modId) {
+      return permData.get('essMigrated', false) != true ||
+        (modId in ['medical', 'help'] && permData.get('essCapabilitiesVersion', 1) < 2) ||
+        (modId in ['training', 'documents'] && permData.get('essCapabilitiesVersion', 1) < 3) ||
+        (modId == 'leaves' && permData.get('essCapabilitiesVersion', 1) < 4);
+    }
+
+    function isLegacyEmployeeRoleDoc(roleName, modId) {
+      return roleName == 'Employee' &&
+        rolePermExists('Employee') &&
+        matchesLegacyEssGap(getRolePermData('Employee'), modId);
+    }
+
+    // Unified dynamic RBAC check: evaluates Administrator, dynamic role_permissions, user overrides, and unseeded defaults
+    function hasModulePerm(modId, actionKey) {
+      return isAdmin() || (
+        isVerifiedActive() &&
+        userDocExists() &&
+        !isOverrideModuleDisabled(modId) &&
+        !isOverrideActionDisabled(modId, actionKey) &&
+        // Auditor is strictly read-only across all modules (except account profile/password)
+        (!isAuditor() || actionKey in ['view', 'export', 'print']) &&
+        (
+          hasUserOverrideAction(modId, actionKey) ||
+          (
+            rolePermExists(normalizeRoleDocId(getUserData().role)) &&
+            !isLegacyEmployeeRoleDoc(getUserData().role, modId)
+              ? hasRoleModuleAction(normalizeRoleDocId(getUserData().role), modId, actionKey)
+              : hasDefaultSystemModulePerm(getUserData().role, modId, actionKey)
+          )
+        )
+      );
+    }
+
+    function hasSubmenuPerm(modId, subId, actionKey) {
+      return isAdmin() || (
+        isVerifiedActive() &&
+        userDocExists() &&
+        !isOverrideModuleDisabled(modId) &&
+        !isOverrideSubmenuDisabled(modId, subId) &&
+        !isOverrideActionDisabled(modId, actionKey) &&
+        (!isAuditor() || actionKey in ['view', 'export', 'print']) &&
+        (
+          hasUserOverrideSubmenuAction(modId, subId, actionKey) ||
+          (
+            rolePermExists(normalizeRoleDocId(getUserData().role)) &&
+            !isLegacyEmployeeRoleDoc(getUserData().role, modId)
+              ? hasRoleSubmenuAction(normalizeRoleDocId(getUserData().role), modId, subId, actionKey)
+              : hasDefaultSystemSubmenuPerm(getUserData().role, modId, subId, actionKey)
+          )
+        )
+      );
     }
 
     function isOwnerEmail(email) {
       return isEmailVerified() &&
         request.auth.token.email != null &&
         email is string &&
-        request.auth.token.email.lower() == email.lower();
+        email.trim().lower() == request.auth.token.email.lower();
     }
 
     function isOwnerUid(uid) {
@@ -82,301 +355,1106 @@ service cloud.firestore {
     }
 
     function getEmployeeId() {
-      return userDocExists() ? getUserData().employeeId : null;
+      return userDocExists() ? getUserData().get('employeeId', null) : null;
     }
 
     function isOwnRecord(employeeId) {
-      return isEmailVerified() &&
+      return isVerifiedActive() &&
         employeeId is string &&
         getEmployeeId() is string &&
         getEmployeeId() == employeeId;
     }
 
-    // Entity validation blueprints
+    function isEmployeeLinkedUid(data) {
+      return isEmailVerified() &&
+        'uid' in data &&
+        data.uid is string &&
+        data.uid == request.auth.uid;
+    }
+
+    function isEmployeeSelfEmailMatch(data) {
+      return isEmailVerified() &&
+        request.auth.token.email != null &&
+        (
+          ('emailLower' in data && data.emailLower == request.auth.token.email.lower()) ||
+          ('email' in data && data.email == request.auth.token.email) ||
+          ('email' in data && data.email == request.auth.token.email.lower())
+        );
+    }
+
+    function isSelfLinkedEmployeeId(empId) {
+      return isValidId(empId) &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/employees/$(empId)) &&
+        get(/databases/$(database)/documents/employees/$(empId)).data.status == 'Active' &&
+        get(/databases/$(database)/documents/employees/$(empId)).data.get('isDeleted', false) != true &&
+        (
+          get(/databases/$(database)/documents/employees/$(empId)).data.get('uid', null) == null ||
+          get(/databases/$(database)/documents/employees/$(empId)).data.get('uid', null) == request.auth.uid
+        ) &&
+        get(/databases/$(database)/documents/employees/$(empId)).data.email is string &&
+        get(/databases/$(database)/documents/employees/$(empId)).data.email.trim().lower() == request.auth.token.email.lower();
+    }
+
+    // Admin-provisioned invite lookup bound strictly to verified token email
+    function hasInviteForAuthEmail() {
+      return isEmailVerified() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower()));
+    }
+
+    function getInviteForAuthEmail() {
+      return get(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower())).data;
+    }
+
+    function matchesInviteProfile(data) {
+      return hasInviteForAuthEmail() &&
+        getInviteForAuthEmail().status != 'Inactive' &&
+        getInviteForAuthEmail().status != 'Suspended' &&
+        data.role == getInviteForAuthEmail().role &&
+        data.get('employeeId', null) == getInviteForAuthEmail().get('employeeId', null);
+    }
+
+    // =========================================================================
+    // Entity Schema Validation Helpers
+    // =========================================================================
     function isValidUser(data) {
-      return data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'fullName', 'email', 'role', 'status']) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
         data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 256 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 256 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 128 &&
+        data.status in ['Active', 'Inactive', 'Pending Verification', 'Suspended'] &&
+        (!('password' in data) || data.password == null || data.password == '');
+    }
+
+    function isValidUserInvite(data) {
+      return data.keys().hasAll(['email', 'role', 'status']) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 256 &&
         data.role is string && data.role.size() >= 1 && data.role.size() <= 128 &&
         data.status in ['Active', 'Inactive', 'Pending Verification', 'Suspended'];
     }
 
     function isValidHRRequest(data) {
-      return data.keys().hasAll(['id', 'employeeId', 'employeeName', 'requestType', 'subject', 'description', 'status', 'createdDate', 'updatedDate']) &&
+      return data.keys().hasAll(['id', 'employeeId', 'employeeName', 'requestType', 'subject', 'description', 'status', 'updatedDate']) &&
         isValidId(data.id) &&
         isValidId(data.employeeId) &&
-        data.employeeName is string && data.employeeName.size() <= 256 &&
-        data.requestType in ['profile_update', 'attendance_correction', 'letter_request', 'general_hr'] &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
+        data.requestType in ['profile_update', 'attendance_correction', 'letter_request', 'medical_reimbursement', 'training_request', 'general_hr'] &&
         data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 256 &&
         data.description is string && data.description.size() >= 3 && data.description.size() <= 2000 &&
         data.status in ['Pending', 'Approved', 'Rejected', 'Cancelled'] &&
-        data.createdDate is string && data.createdDate.size() <= 64 &&
+        (
+          ('submittedDate' in data && data.submittedDate is string && data.submittedDate.size() <= 64) ||
+          ('createdDate' in data && data.createdDate is string && data.createdDate.size() <= 64)
+        ) &&
         data.updatedDate is string && data.updatedDate.size() <= 64;
     }
 
     function isValidNotification(data) {
-      return data.keys().hasAll(['id', 'title', 'message', 'category', 'isRead', 'createdDate', 'createdBy']) &&
+      return data.keys().hasAll(['id', 'title', 'message', 'category', 'createdDate', 'createdBy']) &&
         isValidId(data.id) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 256 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
         data.category in ['personal', 'announcement'] &&
-        data.isRead is bool &&
+        (!('isRead' in data) || data.isRead is bool) &&
+        (!('readByUserIds' in data) || (data.readByUserIds is list && data.readByUserIds.size() <= 500)) &&
         data.createdDate is string && data.createdDate.size() <= 64 &&
         data.createdBy is string && data.createdBy.size() <= 256;
     }
 
     function isValidDriveAssociation(data) {
-      return data.keys().hasAll(['id', 'fileId', 'fileName', 'fileLink', 'targetType', 'targetId', 'targetName', 'linkedBy', 'linkedDate']) &&
+      return data.keys().hasAll(['id', 'fileId', 'fileName', 'webViewLink', 'targetType', 'targetId', 'associatedBy', 'associatedDate']) &&
         isValidId(data.id) &&
-        data.fileId is string && data.fileId.size() <= 256 &&
-        data.fileName is string && data.fileName.size() <= 256 &&
-        data.fileLink is string && data.fileLink.size() <= 1024 &&
+        data.fileId is string && data.fileId.size() >= 1 && data.fileId.size() <= 512 &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 256 &&
+        data.webViewLink is string && data.webViewLink.size() >= 1 && data.webViewLink.size() <= 2048 &&
         data.targetType in ['Employee', 'Department'] &&
-        data.targetId is string && data.targetId.size() <= 128 &&
-        data.targetName is string && data.targetName.size() <= 256 &&
-        data.linkedBy is string && data.linkedBy.size() <= 256 &&
-        data.linkedDate is string && data.linkedDate.size() <= 64;
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        (!('mimeType' in data) || data.mimeType == null || (data.mimeType is string && data.mimeType.size() <= 128)) &&
+        data.associatedBy is string && data.associatedBy.size() <= 256 &&
+        data.associatedDate is string && data.associatedDate.size() <= 64;
     }
 
-    // Connection verification endpoint
+    function isValidSalaryAdjustment(data) {
+      return data.keys().hasAll([
+          'id', 'requestRefNo', 'employeeId', 'employeeName',
+          'adjustmentType', 'currentBasicSalary', 'proposedBasicSalary',
+          'effectiveDate', 'reason', 'status', 'applicationStatus',
+          'requestedBy', 'requestedDate', 'updatedBy', 'updatedDate'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.requestRefNo is string && data.requestRefNo.size() >= 2 && data.requestRefNo.size() <= 64 &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
+        data.adjustmentType in [
+          'Annual Increment', 'Promotion Adjustment', 'Market Adjustment',
+          'Allowance Revision', 'Merit Increase', 'Correction', 'Other'
+        ] &&
+        data.currentBasicSalary is number && data.currentBasicSalary >= 0 &&
+        data.proposedBasicSalary is number && data.proposedBasicSalary > 0 &&
+        data.effectiveDate is string && data.effectiveDate.size() >= 8 && data.effectiveDate.size() <= 16 &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 2000 &&
+        data.status in ['Draft', 'Submitted', 'Pending Approval', 'Approved', 'Rejected', 'Cancelled'] &&
+        data.applicationStatus in ['Not Applicable', 'Scheduled', 'Applied', 'Failed'] &&
+        data.requestedBy is string && data.requestedBy.size() >= 3 && data.requestedBy.size() <= 256 &&
+        data.requestedDate is string && data.requestedDate.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy.size() <= 256 &&
+        data.updatedDate is string && data.updatedDate.size() <= 64;
+    }
+
+    function isHrOrAdminLeaveOperator() {
+      return isAdmin() || (
+        isVerifiedActive() &&
+        userDocExists() &&
+        !(getUserData().role in ['Employee', 'Department Head', 'Auditor', 'Accountant']) &&
+        (
+          getUserData().role in ['HR Officer', 'HR Manager'] ||
+          hasModulePerm('leaves', 'create')
+        )
+      );
+    }
+
+    function isValidLeaveRecord(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'leaveType', 'startDate', 'endDate',
+          'daysCount', 'reason', 'status', 'remarks', 'recordedBy',
+          'createdDate', 'updatedDate'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.leaveType is string && data.leaveType.size() >= 1 && data.leaveType.size() <= 128 &&
+        data.startDate is string && data.startDate.size() >= 8 && data.startDate.size() <= 16 &&
+        data.endDate is string && data.endDate.size() >= 8 && data.endDate.size() <= 16 &&
+        data.endDate >= data.startDate &&
+        data.daysCount is number && data.daysCount > 0 && data.daysCount <= 366 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 512 &&
+        data.status in ['Active', 'Completed', 'Cancelled'] &&
+        data.remarks is string && data.remarks.size() <= 512 &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 256 &&
+        data.createdDate is string && data.createdDate.size() <= 64 &&
+        data.updatedDate is string && data.updatedDate.size() <= 64;
+    }
+
+    function isValidLeaveEntitlement(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'leaveTypeId', 'leaveTypeName',
+          'leaveYear', 'openingBalance', 'annualEntitlement', 'updatedDate'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
+        data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
+        data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
+        data.openingBalance is number && data.openingBalance >= -366 && data.openingBalance <= 366 &&
+        data.annualEntitlement is number && data.annualEntitlement >= 0 && data.annualEntitlement <= 366 &&
+        data.updatedDate is string && data.updatedDate.size() <= 64;
+    }
+
+    function isValidEmployeeLeaveBalance(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'leaveTypeId', 'leaveTypeName', 'leaveYear',
+          'openingBalance', 'annualEntitlement', 'carriedForwardBalance',
+          'leaveUtilized', 'expiredLeave', 'remainingBalance', 'lastUpdated'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
+        data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
+        data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
+        data.openingBalance is number &&
+        data.annualEntitlement is number && data.annualEntitlement >= 0 &&
+        data.carriedForwardBalance is number && data.carriedForwardBalance >= 0 &&
+        data.leaveUtilized is number && data.leaveUtilized >= 0 &&
+        data.expiredLeave is number && data.expiredLeave >= 0 &&
+        data.remainingBalance is number &&
+        data.lastUpdated is string && data.lastUpdated.size() <= 64;
+    }
+
+    function isValidLeaveCarryOver(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'employeeName', 'leaveTypeId', 'leaveTypeName',
+          'sourceLeaveYear', 'destinationLeaveYear', 'unusedPreviousBalance',
+          'maxPolicyLimit', 'carryOverAmount', 'expiredAmount', 'status',
+          'recordedDate', 'recordedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
+        data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
+        data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
+        data.sourceLeaveYear is string && data.sourceLeaveYear.size() >= 4 && data.sourceLeaveYear.size() <= 16 &&
+        data.destinationLeaveYear is string && data.destinationLeaveYear.size() >= 4 && data.destinationLeaveYear.size() <= 16 &&
+        data.unusedPreviousBalance is number && data.unusedPreviousBalance >= 0 &&
+        data.maxPolicyLimit is number && data.maxPolicyLimit >= 0 &&
+        data.carryOverAmount is number && data.carryOverAmount >= 0 && data.carryOverAmount <= 366 &&
+        data.expiredAmount is number && data.expiredAmount >= 0 &&
+        data.status in ['Approved', 'Expired', 'Cancelled'] &&
+        data.recordedDate is string && data.recordedDate.size() <= 64 &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 256;
+    }
+
+    function isValidLeaveAdjustment(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'leaveTypeId', 'leaveTypeName', 'leaveYear',
+          'adjustmentType', 'amount', 'previousRemaining', 'newRemaining',
+          'reason', 'performedBy', 'timestamp'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.employeeId) &&
+        data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
+        data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
+        data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
+        data.adjustmentType in [
+          'Credit', 'Debit', 'Correction', 'Carry-Over', 'Expiry / Forfeiture',
+          'Manual Adjustment', 'Year-End Carry Forward', 'Expiration', 'System Reset'
+        ] &&
+        data.amount is number && data.amount >= -366 && data.amount <= 366 &&
+        data.previousRemaining is number &&
+        data.newRemaining is number &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 512 &&
+        data.performedBy is string && data.performedBy.size() >= 1 && data.performedBy.size() <= 256 &&
+        data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidLeaveTypeConfig(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'code', 'annualEntitlement', 'isPaid', 'accrualRule',
+          'carryForwardEligible', 'maxCarryForwardDays', 'expirationPeriodMonths',
+          'requiresSupportingDocument', 'status'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 128 &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
+        data.annualEntitlement is number && data.annualEntitlement >= 0 && data.annualEntitlement <= 366 &&
+        data.isPaid is bool &&
+        data.accrualRule in ['Annual', 'Monthly', 'Immediate'] &&
+        data.carryForwardEligible is bool &&
+        data.maxCarryForwardDays is number && data.maxCarryForwardDays >= 0 && data.maxCarryForwardDays <= 366 &&
+        data.expirationPeriodMonths is number && data.expirationPeriodMonths >= 0 &&
+        data.requiresSupportingDocument is bool &&
+        data.status in ['Active', 'Inactive'];
+    }
+
+    function isValidLeaveAuditLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'timestamp', 'userId', 'userEmail', 'userRole',
+          'module', 'action', 'recordEntity', 'details'
+        ]) &&
+        data.id == logId &&
+        isValidId(data.id) &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userEmail is string && data.userEmail.size() >= 1 && data.userEmail.size() <= 256 &&
+        data.userRole is string && data.userRole.size() >= 1 && data.userRole.size() <= 128 &&
+        data.module is string && data.module.size() >= 1 && data.module.size() <= 128 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 128 &&
+        data.recordEntity is string && data.recordEntity.size() >= 1 && data.recordEntity.size() <= 256 &&
+        data.details is string && data.details.size() <= 1024;
+    }
+
+    function isValidLeaveImportLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'importBatchId', 'filename', 'importedBy', 'importedDate',
+          'openingBalanceInterpretation', 'totalRecords', 'successfulRecords',
+          'yearsCovered', 'status'
+        ]) &&
+        data.id == logId &&
+        isValidId(data.id) &&
+        isValidId(data.importBatchId) &&
+        data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 256 &&
+        data.importedBy is string && data.importedBy.size() >= 1 && data.importedBy.size() <= 256 &&
+        data.openingBalanceInterpretation in ['excludes_carry_over', 'includes_carry_over'] &&
+        data.totalRecords is number && data.totalRecords >= 0 &&
+        data.successfulRecords is number && data.successfulRecords >= 0 &&
+        data.yearsCovered is list && data.yearsCovered.size() <= 50 &&
+        data.status in ['Completed', 'Completed with Skips', 'Failed'];
+    }
+
+    // =========================================================================
+    // Connection Verification Endpoint
+    // =========================================================================
     match /test/connection {
       allow read: if isSignedIn();
     }
 
-    // User Accounts collection (strict PII & anti-escalation isolation)
+    // =========================================================================
+    // Administrator Pre-Provisioned Invites (Email-Bound Role Claiming)
+    // =========================================================================
+    match /user_invites/{emailKey} {
+      allow get: if isAdmin() || (
+        isEmailVerified() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower() == emailKey
+      );
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        emailKey is string &&
+        emailKey.size() >= 3 &&
+        emailKey.size() <= 256 &&
+        emailKey.matches('^[^/]+@[^/]+\\.[^/]+$') &&
+        isValidUserInvite(incoming()) &&
+        emailKey == incoming().email.lower();
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // User Accounts Collection (Strict PII & Anti-Privilege-Escalation)
+    // =========================================================================
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwnerUid(userId) || isStaff() || isAuditor());
-      allow list: if isStaff() || isAuditor();
+      allow get: if isSignedIn() && isValidId(userId) && (
+        isOwnerUid(userId) ||
+        isStaff() ||
+        isAuditor() ||
+        hasSubmenuPerm('settings', 'users', 'view')
+      );
+      allow list: if isStaff() || isAuditor() || hasSubmenuPerm('settings', 'users', 'view');
+
       allow create: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
         isAdmin() ||
         (
           isOwnerUid(userId) &&
           !incoming().keys().hasAny(['permissionOverrides']) &&
           (
-            incoming().role == 'Employee' ||
             (
-              request.auth.token.email != null &&
-              request.auth.token.email.lower() in ['contactesfaye@gmail.com', 'tesfayeteklufeyissa@gmail.com'] &&
-              incoming().role == 'Administrator'
-            )
+              incoming().role == 'Employee' &&
+              incoming().status in ['Pending Verification', 'Active'] &&
+              (
+                incoming().get('employeeId', null) == null ||
+                isSelfLinkedEmployeeId(incoming().employeeId)
+              )
+            ) ||
+            (isBootstrapAdminEmail() && incoming().role == 'Administrator') ||
+            matchesInviteProfile(incoming())
           )
         )
       );
+
       allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
         isAdmin() ||
         (
           isOwnerUid(userId) &&
           isEmailVerified() &&
           incoming().id == existing().id &&
-          incoming().email == existing().email &&
-          incoming().role == existing().role &&
-          incoming().status == existing().status &&
-          incoming().get('employeeId', null) == existing().get('employeeId', null) &&
+          incoming().email.lower() == existing().email.lower() &&
           incoming().get('permissionOverrides', null) == existing().get('permissionOverrides', null) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'emailVerified', 'fullName', 'ownerUid'])
+          !(existing().status in ['Inactive', 'Suspended']) &&
+          incoming().status in ['Pending Verification', 'Active'] &&
+          (incoming().status == existing().status || existing().status == 'Pending Verification') &&
+          (
+            (
+              incoming().role == existing().role &&
+              incoming().get('employeeId', null) == existing().get('employeeId', null) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'emailVerified', 'fullName', 'ownerUid', 'status'])
+            ) ||
+            (
+              existing().get('employeeId', null) == null &&
+              incoming().role == existing().role &&
+              isSelfLinkedEmployeeId(incoming().get('employeeId', null)) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['employeeId', 'lastLogin', 'emailVerified', 'fullName', 'ownerUid', 'status'])
+            ) ||
+            (
+              matchesInviteProfile(incoming()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['role', 'employeeId', 'lastLogin', 'emailVerified', 'fullName', 'ownerUid', 'status'])
+            )
+          )
         )
       );
-      allow delete: if isAdmin() && isValidId(userId);
+
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId;
     }
 
-    // Employee Master records
+    // =========================================================================
+    // Employee Master Records
+    // =========================================================================
     match /employees/{empId} {
-      allow get: if isEmailVerified() && isValidId(empId) && (
+      allow get: if isVerifiedActive() && isValidId(empId) && (
         isStaff() ||
         isAuditor() ||
-        isDepartmentHead() ||
-        isOwnRecord(empId) ||
-        isOwnerEmail(existing().email)
+        (!isEmployee() && (
+          hasModulePerm('employees', 'view') ||
+          hasModulePerm('payroll', 'view') ||
+          hasModulePerm('reports', 'view')
+        )) ||
+        isEmployeeLinkedUid(existing()) ||
+        isEmployeeSelfEmailMatch(existing()) ||
+        (hasModulePerm('employees', 'view') && (isOwnRecord(empId) || isOwnerEmail(existing().email)))
       );
-      allow list: if isEmailVerified() && (
+      allow list: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
-        isDepartmentHead() ||
-        isOwnRecord(existing().employeeId) ||
-        isOwnerEmail(existing().email)
+        (!isEmployee() && (
+          hasModulePerm('employees', 'view') ||
+          hasModulePerm('payroll', 'view') ||
+          hasModulePerm('reports', 'view')
+        )) ||
+        isEmployeeLinkedUid(existing()) ||
+        isEmployeeSelfEmailMatch(existing()) ||
+        (hasModulePerm('employees', 'view') && isOwnRecord(existing().employeeId))
       );
-      allow create, update: if isStaff() && isValidId(empId);
-      allow delete: if isAdmin() && isValidId(empId);
-    }
-
-    // Departments
-    match /departments/{deptId} {
-      allow read: if isEmailVerified();
-      allow write: if isAdmin() && isValidId(deptId);
-    }
-
-    // Attendance Records
-    match /attendance/{attId} {
-      allow read: if isEmailVerified() && (
-        isStaff() ||
-        isAuditor() ||
-        isDepartmentHead() ||
-        isOwnRecord(existing().employeeId) ||
-        isOwnerEmail(existing().get('employeeEmail', null))
+      allow create: if isVerifiedActive() && isValidId(empId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('employees', 'create')
       );
-      allow create, update, delete: if isStaff() && isValidId(attId);
-    }
-
-    // Leave Applications & Records
-    match /leaves/{leaveId} {
-      allow read: if isEmailVerified() && (
-        isStaff() ||
-        isAuditor() ||
-        isDepartmentHead() ||
-        isOwnRecord(existing().employeeId) ||
-        isOwnerEmail(existing().get('employeeEmail', null))
-      );
-      allow create: if isEmailVerified() && isValidId(leaveId) && (
-        isStaff() ||
-        isDepartmentHead() ||
-        (isOwnRecord(incoming().employeeId) && incoming().status == 'Active')
-      );
-      allow update: if isEmailVerified() && isValidId(leaveId) && (
-        isStaff() ||
-        isDepartmentHead() ||
+      allow update: if isVerifiedActive() && isValidId(empId) && (
+        (
+          !isEmployee() && (
+            isAdmin() ||
+            hasModulePerm('employees', 'edit') ||
+            hasModulePerm('employees', 'delete') ||
+            (
+              hasModulePerm('requests', 'approve') &&
+              incoming().employeeId == existing().employeeId &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'altPhoneNumber', 'address', 'updatedDate', 'updatedBy'])
+            )
+          )
+        ) ||
+        (
+          existing().status == 'Active' &&
+          existing().get('isDeleted', false) != true &&
+          existing().get('uid', null) == null &&
+          isOwnerEmail(existing().email) &&
+          incoming().employeeId == existing().employeeId &&
+          incoming().get('departmentId', null) == existing().get('departmentId', null) &&
+          incoming().get('role', null) == existing().get('role', null) &&
+          incoming().uid == request.auth.uid &&
+          incoming().get('emailLower', existing().email.trim().lower()) == request.auth.token.email.lower() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'emailLower', 'accountLinkedAt', 'accountLinkedBy'])
+        ) ||
         (
           isEmployee() &&
-          isOwnRecord(existing().employeeId) &&
+          hasModulePerm('employees', 'view') &&
+          isOwnRecord(empId) &&
           existing().status == 'Active' &&
-          incoming().status == 'Cancelled' &&
+          existing().get('isDeleted', false) != true &&
           incoming().employeeId == existing().employeeId &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedDate']) &&
-          incoming().updatedDate is string && incoming().updatedDate.size() <= 64
+          incoming().email == existing().email &&
+          incoming().fullName == existing().fullName &&
+          incoming().get('departmentId', null) == existing().get('departmentId', null) &&
+          incoming().get('position', null) == existing().get('position', null) &&
+          incoming().get('hireDate', null) == existing().get('hireDate', null) &&
+          incoming().get('status', null) == existing().get('status', null) &&
+          incoming().get('role', null) == existing().get('role', null) &&
+          incoming().get('uid', null) == existing().get('uid', null) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['altPhoneNumber', 'emergencyContacts', 'updatedDate', 'updatedBy'])
         )
       );
-      allow delete: if isStaff() && isValidId(leaveId);
+      allow delete: if isAdmin() && isValidId(empId);
+
+      // Optional nested personal HR subcollections strictly scoped by own employee record
+      match /{subcol}/{docId} {
+        allow read: if isVerifiedActive() && isValidId(empId) && (
+          isStaff() ||
+          isAuditor() ||
+          isOwnRecord(empId) ||
+          (
+            exists(/databases/$(database)/documents/employees/$(empId)) &&
+            (
+              isEmployeeLinkedUid(get(/databases/$(database)/documents/employees/$(empId)).data) ||
+              isEmployeeSelfEmailMatch(get(/databases/$(database)/documents/employees/$(empId)).data)
+            )
+          )
+        );
+        allow write: if isVerifiedActive() && isValidId(empId) && !isEmployee() && (
+          isAdmin() || isStaff()
+        );
+      }
     }
 
-    // Payslips & Payroll Records (strictly read-only for Employees on own records)
-    match /payslips/{payslipId} {
-      allow read: if isEmailVerified() && (
+    // =========================================================================
+    // Departments
+    // =========================================================================
+    match /departments/{deptId} {
+      allow read: if isVerifiedActive();
+      allow create: if isVerifiedActive() && isValidId(deptId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('departments', 'create')
+      );
+      allow update: if isVerifiedActive() && isValidId(deptId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('departments', 'edit')
+      );
+      allow delete: if isVerifiedActive() && isValidId(deptId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('departments', 'delete')
+      );
+    }
+
+    // =========================================================================
+    // Attendance Records
+    // =========================================================================
+    match /attendance/{attId} {
+      allow read: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
-        isOwnRecord(existing().employeeId) ||
-        isOwnerEmail(existing().get('recipientEmail', null))
+        (!isEmployee() && (
+          hasModulePerm('attendance', 'view') ||
+          hasSubmenuPerm('reports', 'attendance', 'view')
+        )) ||
+        (hasModulePerm('attendance', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
       );
-      allow write: if isStaff() && isValidId(payslipId);
-      allow delete: if isAdmin() && isValidId(payslipId);
+      allow create: if isVerifiedActive() && isValidId(attId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('attendance', 'create') || hasModulePerm('requests', 'approve')
+      );
+      allow update: if isVerifiedActive() && isValidId(attId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('attendance', 'edit') || hasModulePerm('attendance', 'approve') || hasModulePerm('attendance', 'delete') || hasModulePerm('requests', 'approve')
+      );
+      allow delete: if isVerifiedActive() && isValidId(attId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('attendance', 'delete')
+      );
+    }
+
+    // =========================================================================
+    // Leave Transactions, Balances, Carry-Overs, Adjustments & Ledger Audit Logs
+    // (HR Officer / HR Manager / Administrator write-only; Employees strictly read-only own records)
+    // =========================================================================
+    match /leaves/{leaveId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (
+          hasModulePerm('leaves', 'view') && (
+            !isEmployee() ||
+            isOwnRecord(existing().employeeId) ||
+            isOwnerEmail(existing().get('employeeEmail', null)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+          )
+        )
+      );
+      allow create, update: if isValidId(leaveId) &&
+        isValidLeaveRecord(incoming()) &&
+        isHrOrAdminLeaveOperator();
+      allow delete: if isValidId(leaveId) && (
+        isAdmin() || (
+          isVerifiedActive() &&
+          userDocExists() &&
+          !(getUserData().role in ['Employee', 'Department Head', 'Auditor', 'Accountant']) &&
+          hasModulePerm('leaves', 'delete')
+        )
+      );
+    }
+
+    match /leave_types/{typeId} {
+      allow read: if isVerifiedActive();
+      allow create, update: if isValidId(typeId) &&
+        isValidLeaveTypeConfig(incoming()) && (
+          isAdmin() || (
+            isVerifiedActive() &&
+            userDocExists() &&
+            getUserData().role in ['HR Officer', 'HR Manager'] &&
+            hasModulePerm('leaves', 'manage')
+          )
+        );
+      allow delete: if isAdmin() && isValidId(typeId);
+    }
+
+    match /leave_entitlements/{entId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (
+          hasModulePerm('leaves', 'view') && (
+            !isEmployee() ||
+            isOwnRecord(existing().employeeId) ||
+            isOwnerEmail(existing().get('employeeEmail', null)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+          )
+        )
+      );
+      allow create, update: if isValidId(entId) &&
+        isValidLeaveEntitlement(incoming()) &&
+        isHrOrAdminLeaveOperator();
+      allow delete: if isAdmin() && isValidId(entId);
+    }
+
+    match /leave_balances/{balId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (
+          hasModulePerm('leaves', 'view') && (
+            !isEmployee() ||
+            isOwnRecord(existing().employeeId) ||
+            isOwnerEmail(existing().get('employeeEmail', null)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+          )
+        )
+      );
+      allow create, update: if isValidId(balId) &&
+        isValidEmployeeLeaveBalance(incoming()) &&
+        isHrOrAdminLeaveOperator();
+      allow delete: if isAdmin() && isValidId(balId);
+    }
+
+    match /leave_carry_overs/{coId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (
+          hasModulePerm('leaves', 'view') && (
+            !isEmployee() ||
+            isOwnRecord(existing().employeeId) ||
+            isOwnerEmail(existing().get('employeeEmail', null)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+          )
+        )
+      );
+      allow create, update: if isValidId(coId) &&
+        isValidLeaveCarryOver(incoming()) &&
+        isHrOrAdminLeaveOperator();
+      allow delete: if isAdmin() && isValidId(coId);
+    }
+
+    match /leave_adjustments/{adjId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (
+          hasModulePerm('leaves', 'view') && (
+            !isEmployee() ||
+            isOwnRecord(existing().employeeId) ||
+            isOwnerEmail(existing().get('employeeEmail', null)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+          )
+        )
+      );
+      allow create, update: if isValidId(adjId) &&
+        isValidLeaveAdjustment(incoming()) &&
+        isHrOrAdminLeaveOperator();
+      allow delete: if isAdmin() && isValidId(adjId);
+    }
+
+    match /leave_audit_logs/{logId} {
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() ||
+        isAuditor() ||
+        hasModulePerm('leaves', 'view')
+      );
+      allow create: if isValidId(logId) &&
+        isValidLeaveAuditLog(incoming(), logId) &&
+        isHrOrAdminLeaveOperator();
+      allow update, delete: if false;
+    }
+
+    match /leave_import_logs/{logId} {
+      allow read: if isStaff() || isAuditor();
+      allow create: if isStaff() &&
+        isValidId(logId) &&
+        isValidLeaveImportLog(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // Payslips & Payroll Records (Strictly Read-Only for Employees)
+    // =========================================================================
+    match /payslips/{payslipId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('payroll', 'view')) ||
+        (hasModulePerm('payroll', 'view') && (isOwnRecord(existing().employeeId) || isOwnerEmail(existing().get('recipientEmail', null))))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(payslipId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'processing', 'create') ||
+        hasSubmenuPerm('payroll', 'payslips', 'create') ||
+        hasSubmenuPerm('payroll', 'payslips', 'edit')
+      );
+      allow delete: if isVerifiedActive() && isValidId(payslipId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('payroll', 'delete')
+      );
     }
 
     match /payroll_records/{recordId} {
-      allow read: if isEmailVerified() && (
+      allow read: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
-        isOwnRecord(existing().employeeId) ||
-        isOwnerEmail(existing().get('employeeEmail', null))
+        (!isEmployee() && hasModulePerm('payroll', 'view')) ||
+        (hasModulePerm('payroll', 'view') && (isOwnRecord(existing().employeeId) || isOwnerEmail(existing().get('employeeEmail', null))))
       );
-      allow write: if isStaff() && isValidId(recordId);
+      allow create, update: if isVerifiedActive() && isValidId(recordId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'processing', 'create') ||
+        hasSubmenuPerm('payroll', 'processing', 'edit') ||
+        hasSubmenuPerm('payroll', 'approval', 'approve') ||
+        hasSubmenuPerm('payroll', 'csv_import', 'create') ||
+        hasModulePerm('payroll', 'delete')
+      );
       allow delete: if isAdmin() && isValidId(recordId);
     }
 
-    // Salary Components & Periods
+    // =========================================================================
+    // Salary Components, Payroll Periods & Salary Structures
+    // =========================================================================
     match /salary_components/{compId} {
-      allow read: if isEmailVerified();
-      allow write: if isAdmin() && isValidId(compId);
+      allow read: if isVerifiedActive();
+      allow write: if isVerifiedActive() && isValidId(compId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'config', 'create') ||
+        hasSubmenuPerm('payroll', 'config', 'edit') ||
+        hasModulePerm('payroll', 'delete')
+      );
     }
 
     match /payroll_periods/{periodId} {
-      allow read: if isEmailVerified();
-      allow write: if isAdmin() && isValidId(periodId);
+      allow read: if isVerifiedActive();
+      allow write: if isVerifiedActive() && isValidId(periodId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'config', 'create') ||
+        hasSubmenuPerm('payroll', 'config', 'edit') ||
+        hasSubmenuPerm('payroll', 'processing', 'edit') ||
+        hasSubmenuPerm('payroll', 'approval', 'approve') ||
+        hasModulePerm('payroll', 'delete')
+      );
     }
 
     match /employee_salary_structures/{structId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor() || isOwnRecord(existing().employeeId));
-      allow write: if isStaff() && isValidId(structId);
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('payroll', 'view')) ||
+        (hasModulePerm('payroll', 'view') && isOwnRecord(existing().employeeId))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(structId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'salary_setup', 'create') ||
+        hasSubmenuPerm('payroll', 'salary_setup', 'edit') ||
+        hasSubmenuPerm('payroll', 'csv_import', 'create') ||
+        hasSubmenuPerm('payroll', 'salary_adjustments', 'approve')
+      ) &&
+        incoming().id is string &&
+        incoming().employeeId is string &&
+        isValidId(incoming().employeeId) &&
+        incoming().basicSalary is number &&
+        incoming().basicSalary >= 0;
+      allow delete: if isAdmin() && isValidId(structId);
     }
 
+    // =========================================================================
+    // Salary Adjustment Workflow Requests
+    // =========================================================================
+    match /salary_adjustments/{adjId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && (
+          hasSubmenuPerm('payroll', 'salary_adjustments', 'view') ||
+          hasSubmenuPerm('payroll', 'salary_setup', 'view')
+        )) ||
+        (isOwnRecord(existing().employeeId) && existing().status == 'Approved')
+      );
+      allow create: if isVerifiedActive() && isValidId(adjId) && !isEmployee() && (
+        isAdmin() || hasSubmenuPerm('payroll', 'salary_adjustments', 'create')
+      ) &&
+        isValidSalaryAdjustment(incoming()) &&
+        incoming().status in ['Draft', 'Submitted', 'Pending Approval'] &&
+        incoming().applicationStatus == 'Not Applicable';
+      allow update: if isVerifiedActive() && isValidId(adjId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'salary_adjustments', 'edit') ||
+        hasSubmenuPerm('payroll', 'salary_adjustments', 'approve')
+      ) &&
+        isValidSalaryAdjustment(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().employeeId == existing().employeeId &&
+        (
+          (
+            existing().status in ['Draft', 'Submitted', 'Pending Approval'] &&
+            incoming().status in ['Draft', 'Submitted', 'Pending Approval', 'Cancelled'] &&
+            incoming().applicationStatus == 'Not Applicable' &&
+            (isAdmin() || hasSubmenuPerm('payroll', 'salary_adjustments', 'edit'))
+          ) ||
+          (
+            existing().status in ['Submitted', 'Pending Approval'] &&
+            incoming().status == 'Rejected' &&
+            incoming().applicationStatus == 'Not Applicable' &&
+            (isAdmin() || hasSubmenuPerm('payroll', 'salary_adjustments', 'approve')) &&
+            (isAdmin() || !isOwnerEmail(existing().requestedBy))
+          ) ||
+          (
+            existing().status in ['Submitted', 'Pending Approval'] &&
+            incoming().status == 'Approved' &&
+            incoming().applicationStatus in ['Scheduled', 'Applied', 'Failed'] &&
+            incoming().proposedBasicSalary == existing().proposedBasicSalary &&
+            incoming().effectiveDate == existing().effectiveDate &&
+            (isAdmin() || hasSubmenuPerm('payroll', 'salary_adjustments', 'approve')) &&
+            (isAdmin() || !isOwnerEmail(existing().requestedBy))
+          ) ||
+          (
+            existing().status == 'Approved' &&
+            existing().applicationStatus in ['Scheduled', 'Failed'] &&
+            incoming().status == 'Approved' &&
+            incoming().applicationStatus in ['Applied', 'Failed', 'Scheduled'] &&
+            incoming().proposedBasicSalary == existing().proposedBasicSalary &&
+            incoming().effectiveDate == existing().effectiveDate &&
+            (isAdmin() || hasSubmenuPerm('payroll', 'salary_adjustments', 'approve'))
+          )
+        );
+      allow delete: if isAdmin() && isValidId(adjId) && existing().status == 'Draft';
+    }
+
+    // =========================================================================
     // Family Members & Medical Expenses
+    // =========================================================================
     match /family_members/{fmId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor() || isOwnRecord(existing().employeeId));
-      allow create, update: if isEmailVerified() && isValidId(fmId) && (isStaff() || isOwnRecord(incoming().employeeId));
-      allow delete: if isStaff() && isValidId(fmId);
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('medical', 'view')) ||
+        (hasModulePerm('medical', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(fmId) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('medical', 'create') ||
+        hasModulePerm('medical', 'edit') ||
+        hasModulePerm('employees', 'edit')
+      );
+      allow delete: if isVerifiedActive() && isValidId(fmId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('medical', 'delete')
+      );
     }
 
     match /medical_expenses/{expId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor() || isOwnRecord(existing().employeeId));
-      allow create, update: if isEmailVerified() && isValidId(expId) && (isStaff() || isOwnRecord(incoming().employeeId));
-      allow delete: if isStaff() && isValidId(expId);
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('medical', 'view')) ||
+        (hasModulePerm('medical', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(expId) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('medical', 'create') ||
+        hasModulePerm('medical', 'edit') ||
+        hasModulePerm('medical', 'approve') ||
+        hasModulePerm('requests', 'approve')
+      );
+      allow delete: if isVerifiedActive() && isValidId(expId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('medical', 'delete')
+      );
     }
 
+    // =========================================================================
+    // Training & Performance Evaluations & Employee Welfare Benefits
+    // =========================================================================
+    match /training_records/{recId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('training', 'view')) ||
+        (hasModulePerm('training', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(recId) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('training', 'create') ||
+        hasModulePerm('training', 'edit') ||
+        hasModulePerm('training', 'approve') ||
+        hasModulePerm('requests', 'approve')
+      );
+      allow delete: if isVerifiedActive() && isValidId(recId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('training', 'delete')
+      );
+    }
+
+    match /performance_evaluations/{evalId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('training', 'view')) ||
+        (hasModulePerm('training', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(evalId) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('training', 'create') ||
+        hasModulePerm('training', 'edit') ||
+        hasModulePerm('training', 'approve')
+      );
+      allow delete: if isVerifiedActive() && isValidId(evalId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('training', 'delete')
+      );
+    }
+
+    match /employee_benefits/{benId} {
+      allow read: if isVerifiedActive() && (
+        isStaff() ||
+        isAuditor() ||
+        (!isEmployee() && hasModulePerm('medical', 'view')) ||
+        (hasModulePerm('medical', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null))
+        ))
+      );
+      allow create, update: if isVerifiedActive() && isValidId(benId) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('medical', 'create') ||
+        hasModulePerm('medical', 'edit')
+      );
+      allow delete: if isVerifiedActive() && isValidId(benId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('medical', 'delete')
+      );
+    }
+
+    // =========================================================================
+    // Statutory Configs & Payroll Operational Ledgers
+    // =========================================================================
     match /tax_configurations/{taxId} {
-      allow read: if isEmailVerified();
-      allow write: if isAdmin() && isValidId(taxId);
+      allow read: if isVerifiedActive();
+      allow write: if isVerifiedActive() && isValidId(taxId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'config', 'create') ||
+        hasSubmenuPerm('payroll', 'config', 'edit')
+      );
     }
 
     match /payroll_approvals/{approvalId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor());
-      allow write: if isStaff() && isValidId(approvalId);
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() ||
+        isAuditor() ||
+        hasSubmenuPerm('payroll', 'approval', 'view') ||
+        hasSubmenuPerm('payroll', 'history', 'view')
+      );
+      allow write: if isVerifiedActive() && isValidId(approvalId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'approval', 'approve') ||
+        hasSubmenuPerm('payroll', 'processing', 'create')
+      );
     }
 
     match /payroll_import_logs/{logId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor());
-      allow write: if isStaff() && isValidId(logId);
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() ||
+        isAuditor() ||
+        hasSubmenuPerm('payroll', 'csv_import', 'view') ||
+        hasSubmenuPerm('payroll', 'history', 'view')
+      );
+      allow write: if isVerifiedActive() && isValidId(logId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'csv_import', 'create')
+      );
     }
 
     match /payroll_settings/{settingId} {
-      allow read: if isEmailVerified();
-      allow write: if isAdmin() && isValidId(settingId);
+      allow read: if isVerifiedActive();
+      allow write: if isVerifiedActive() && isValidId(settingId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'config', 'edit')
+      );
     }
 
     match /payslip_distribution_logs/{logId} {
-      allow read: if isEmailVerified() && (isStaff() || isAuditor());
-      allow write: if isStaff() && isValidId(logId);
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() ||
+        isAuditor() ||
+        hasSubmenuPerm('payroll', 'payslips', 'view')
+      );
+      allow write: if isVerifiedActive() && isValidId(logId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('payroll', 'payslips', 'create') ||
+        hasSubmenuPerm('payroll', 'payslips', 'edit')
+      );
     }
 
-    // System Roles & Dynamic Role Permissions (RBAC)
+    // =========================================================================
+    // System Roles & Dynamic Role Permissions (Admin-Only Write)
+    // =========================================================================
     match /roles/{roleId} {
-      allow read: if isEmailVerified();
+      allow read: if isVerifiedActive();
       allow write: if isAdmin() && isValidId(roleId);
     }
 
     match /role_permissions/{permId} {
-      allow read: if isEmailVerified();
+      allow read: if isVerifiedActive();
       allow write: if isAdmin() && isValidId(permId);
     }
 
-    // Company Config & Public Holidays & Activity Logs
+    // =========================================================================
+    // Company Config, Holidays & Audit / Email Logs
+    // =========================================================================
     match /config/{configId} {
-      allow read: if isEmailVerified();
+      allow read: if isVerifiedActive();
       allow write: if isAdmin() && isValidId(configId);
     }
 
     match /holidays/{holidayId} {
-      allow read: if isEmailVerified();
-      allow write: if isStaff() && isValidId(holidayId);
+      allow read: if isVerifiedActive();
+      allow write: if isVerifiedActive() && isValidId(holidayId) && !isEmployee() && (
+        isAdmin() ||
+        hasSubmenuPerm('settings', 'holidays', 'create') ||
+        hasSubmenuPerm('settings', 'holidays', 'edit') ||
+        hasSubmenuPerm('settings', 'holidays', 'delete')
+      );
     }
 
     match /logs/{logId} {
-      allow read: if isStaff() || isAuditor();
-      allow create: if isEmailVerified() && !isEmployee() && isValidId(logId);
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() || isAuditor() || hasSubmenuPerm('reports', 'audit', 'view')
+      );
+      allow create: if isVerifiedActive() && isValidId(logId) && (
+        (!isEmployee() && !isAuditor()) ||
+        (
+          incoming().keys().hasAll(['id', 'timestamp', 'userId', 'userEmail', 'userRole', 'module', 'action', 'recordEntity', 'details']) &&
+          incoming().id == logId &&
+          incoming().userId == request.auth.uid &&
+          incoming().userEmail is string &&
+          incoming().userEmail.trim().lower() == request.auth.token.email.lower() &&
+          incoming().module == 'Authentication' &&
+          incoming().action == 'Automatic Account Linked' &&
+          isValidId(incoming().recordEntity)
+        )
+      );
       allow update, delete: if isAdmin() && isValidId(logId);
     }
 
     match /email_logs/{logId} {
-      allow read: if isStaff() || isAuditor();
-      allow create: if isEmailVerified() && !isEmployee() && isValidId(logId);
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() ||
+        isAuditor() ||
+        hasModulePerm('settings', 'view') ||
+        hasSubmenuPerm('payroll', 'payslips', 'view')
+      );
+      allow create: if isVerifiedActive() && !isEmployee() && !isAuditor() && isValidId(logId);
       allow update, delete: if isAdmin() && isValidId(logId);
     }
 
     match /email_delivery_logs/{logId} {
-      allow read: if isStaff() || isAuditor();
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() || isAuditor() || hasSubmenuPerm('payroll', 'payslips', 'view')
+      );
       allow write: if isAdmin() && isValidId(logId);
     }
 
+    // =========================================================================
     // ESS HR Requests
+    // =========================================================================
     match /hr_requests/{reqId} {
-      allow read: if isEmailVerified() && (
+      allow read: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
-        isDepartmentHead() ||
-        isOwnRecord(existing().employeeId)
+        (!isEmployee() && hasModulePerm('requests', 'view')) ||
+        (hasModulePerm('requests', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          isOwnerEmail(existing().get('employeeEmail', null)) ||
+          ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+        ))
       );
-      allow create: if isEmailVerified() && isValidId(reqId) && isValidHRRequest(incoming()) && (
-        isStaff() ||
-        (isOwnRecord(incoming().employeeId) && incoming().status == 'Pending')
+      allow create: if isVerifiedActive() && isValidId(reqId) && isValidHRRequest(incoming()) && (
+        isAdmin() ||
+        (!isEmployee() && hasModulePerm('requests', 'create')) ||
+        (hasModulePerm('requests', 'create') && isOwnRecord(incoming().employeeId) && incoming().status == 'Pending')
       );
-      allow update: if isEmailVerified() && isValidId(reqId) && isValidHRRequest(incoming()) && (
-        isStaff() ||
+      allow update: if isVerifiedActive() && isValidId(reqId) && isValidHRRequest(incoming()) && (
+        isAdmin() ||
+        (!isEmployee() && (hasModulePerm('requests', 'edit') || hasModulePerm('requests', 'approve'))) ||
         (
           isOwnRecord(existing().employeeId) &&
           existing().status == 'Pending' &&
@@ -385,44 +1463,92 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedDate'])
         )
       );
-      allow delete: if isStaff() && isValidId(reqId);
+      allow delete: if isVerifiedActive() && isValidId(reqId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('requests', 'delete')
+      );
     }
 
+    // =========================================================================
     // Personal Notifications & HR Announcements
+    // =========================================================================
     match /notifications/{notifId} {
-      allow read: if isEmailVerified() && (
+      allow read: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
+        (!isEmployee() && hasModulePerm('notifications', 'create')) ||
         existing().category == 'announcement' ||
         ('recipientEmployeeId' in existing() && isOwnRecord(existing().recipientEmployeeId)) ||
         ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
       );
-      allow create: if isEmailVerified() && isValidId(notifId) && isStaff() && isValidNotification(incoming());
-      allow update: if isEmailVerified() && isValidId(notifId) && isValidNotification(incoming()) && (
-        isStaff() ||
+      allow create: if isVerifiedActive() && isValidId(notifId) && !isEmployee() && isValidNotification(incoming()) && (
+        isAdmin() ||
+        hasModulePerm('notifications', 'create') ||
+        (
+          incoming().category == 'personal' &&
+          (
+            hasModulePerm('requests', 'approve') ||
+            hasSubmenuPerm('payroll', 'salary_adjustments', 'approve')
+          )
+        )
+      );
+      allow update: if isVerifiedActive() && isValidId(notifId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (!isEmployee() && hasModulePerm('notifications', 'edit')) ||
         (
           (
             existing().category == 'announcement' ||
-            ('recipientEmployeeId' in existing() && isOwnRecord(existing().recipientEmployeeId))
+            ('recipientEmployeeId' in existing() && isOwnRecord(existing().recipientEmployeeId)) ||
+            ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
           ) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readByUserIds']) &&
           incoming().get('readByUserIds', []) is list &&
           incoming().get('readByUserIds', []).size() <= 500
         )
       );
-      allow delete: if isStaff() && isValidId(notifId);
+      allow delete: if isVerifiedActive() && isValidId(notifId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('notifications', 'delete')
+      );
     }
 
-    // Linked Employee & Department Documents Metadata
+    // =========================================================================
+    // Linked Employee & Department Documents Metadata (Document Vault)
+    // =========================================================================
     match /drive_associations/{assocId} {
-      allow read: if isEmailVerified() && (
+      allow read: if isVerifiedActive() && (
         isStaff() ||
         isAuditor() ||
-        (isDepartmentHead() && existing().targetType == 'Department') ||
-        (existing().targetType == 'Employee' && isOwnRecord(existing().targetId))
+        (!isEmployee() && hasModulePerm('documents', 'view')) ||
+        (hasModulePerm('documents', 'view') && (
+          (existing().targetType == 'Employee' && isOwnRecord(existing().targetId)) ||
+          ('ownerUid' in existing() && isOwnerUid(existing().ownerUid))
+        ))
       );
-      allow create, update: if isStaff() && isValidId(assocId) && isValidDriveAssociation(incoming());
-      allow delete: if isStaff() && isValidId(assocId);
+      allow create, update: if isVerifiedActive() && isValidId(assocId) && isValidDriveAssociation(incoming()) && !isEmployee() && (
+        isAdmin() ||
+        hasModulePerm('documents', 'create') ||
+        hasModulePerm('documents', 'edit')
+      );
+      allow delete: if isVerifiedActive() && isValidId(assocId) && !isEmployee() && (
+        isAdmin() || hasModulePerm('documents', 'delete')
+      );
+    }
+
+    // =========================================================================
+    // Employee Payslip & Approved Salary Record View/Download Audit Logs
+    // =========================================================================
+    match /payslip_access_logs/{logId} {
+      allow read: if isVerifiedActive() && !isEmployee() && (
+        isStaff() || isAuditor() || hasSubmenuPerm('payroll', 'payslips', 'view')
+      );
+      allow create: if isVerifiedActive() &&
+        isValidId(logId) &&
+        incoming().keys().hasAll(['id', 'employeeId', 'userId', 'userEmail', 'action', 'referenceId', 'timestamp']) &&
+        isValidId(incoming().id) &&
+        isValidId(incoming().employeeId) &&
+        incoming().action in ['View Payslip', 'Download Payslip', 'Print Payslip', 'View Approved Salary Record'] &&
+        incoming().userId == request.auth.uid &&
+        (isAdmin() || !isEmployee() || isOwnRecord(incoming().employeeId));
+      allow update, delete: if false;
     }
   }
 }

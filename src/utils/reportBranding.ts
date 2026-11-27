@@ -68,6 +68,26 @@ export interface PayslipReportData {
   currency?: string;
 }
 
+export interface ApprovedSalaryRecordReportData {
+  employeeName: string;
+  employeeId: string;
+  department: string;
+  position: string;
+  refNo: string;
+  adjustmentType: string;
+  effectiveDate: string;
+  approvalDate: string;
+  processingDate: string;
+  approvedBy: string;
+  approvalStatus: string;
+  applicationStatus: string;
+  basicSalary: number;
+  allowances: { name: string; amount: number }[];
+  totalConfiguredGross: number;
+  currency?: string;
+  noticeText: string;
+}
+
 export interface ReportExportPayload {
   reportTitle: string;
   filePrefix: string;
@@ -86,6 +106,7 @@ export interface ReportExportPayload {
   orientation?: "portrait" | "landscape" | "auto";
   additionalTables?: ReportAdditionalTable[];
   payslipData?: PayslipReportData;
+  approvedSalaryData?: ApprovedSalaryRecordReportData;
 }
 
 export interface LoadedReportLogo {

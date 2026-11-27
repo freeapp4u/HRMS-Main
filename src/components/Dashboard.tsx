@@ -3,6 +3,9 @@ import {
   Department,
   AttendanceRecord,
   LeaveRecord,
+  LeaveEntitlement,
+  LeaveCarryOverRecord,
+  LeaveBalanceAdjustment,
   User,
   ActivityLog,
   UserRole,
@@ -11,6 +14,11 @@ import {
   HRRequest,
   EmployeeNotification,
   CompanyConfig,
+  MedicalExpense,
+  FamilyMember,
+  EmployeeBenefit,
+  TrainingRecord,
+  PerformanceEvaluation,
 } from "../types";
 import { hasPermission, getDepartmentHeadManagedDeptIds, resolveOwnEmployeeRecord } from "../utils/rbacUtils";
 import { calculateEmployeeLeaveBalance } from "../utils/leaveUtils";
@@ -34,6 +42,10 @@ import {
   ClipboardList,
   Bell,
   Lock,
+  HeartPulse,
+  Info,
+  Award,
+  Shield,
 } from "lucide-react";
 
 interface DashboardProps {
@@ -41,6 +53,9 @@ interface DashboardProps {
   departments: Department[];
   attendance: AttendanceRecord[];
   leaves: LeaveRecord[];
+  leaveEntitlements?: LeaveEntitlement[];
+  leaveCarryOvers?: LeaveCarryOverRecord[];
+  leaveAdjustments?: LeaveBalanceAdjustment[];
   users: User[];
   logs: ActivityLog[];
   currentUser: User | null;
@@ -49,6 +64,12 @@ interface DashboardProps {
   payslips?: Payslip[];
   hrRequests?: HRRequest[];
   notifications?: EmployeeNotification[];
+  medicalExpenses?: MedicalExpense[];
+  familyMembers?: FamilyMember[];
+  employeeBenefits?: EmployeeBenefit[];
+  trainingRecords?: TrainingRecord[];
+  performanceEvaluations?: PerformanceEvaluation[];
+  cloudHydrating?: boolean;
   companyConfig?: CompanyConfig;
   onNavigate: (tabId: string) => void;
   onOpenQuickAddEmployee: () => void;
@@ -61,6 +82,9 @@ export default function Dashboard({
   departments,
   attendance,
   leaves,
+  leaveEntitlements = [],
+  leaveCarryOvers = [],
+  leaveAdjustments = [],
   users,
   logs,
   currentUser,
@@ -69,6 +93,12 @@ export default function Dashboard({
   payslips = [],
   hrRequests = [],
   notifications = [],
+  medicalExpenses = [],
+  familyMembers = [],
+  employeeBenefits = [],
+  trainingRecords = [],
+  performanceEvaluations = [],
+  cloudHydrating = false,
   companyConfig,
   onNavigate,
   onOpenQuickAddEmployee,
@@ -139,10 +169,30 @@ export default function Dashboard({
     : role !== "Auditor" && role !== "Employee";
   const canCreateLeave = rolePermissions
     ? hasPermission(rolePermissions, "leaves", "create")
-    : role !== "Auditor";
+    : role === "Administrator" || role === "HR Officer" || role === "HR Manager";
+  const canRegisterLeave =
+    (role === "Administrator" || role === "HR Officer" || role === "HR Manager") && canCreateLeave;
   const canViewReports = !isEmployee && (rolePermissions
     ? hasPermission(rolePermissions, "reports", "view")
     : true);
+  const canViewDepartments = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "departments", "view")
+    : true);
+  const canViewAttendance = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "attendance", "view")
+    : true);
+  const canViewLeaves = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "leaves", "view")
+    : true);
+  const canViewPayroll = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "payroll", "view")
+    : role === "Administrator" || role === "HR Officer" || role === "Accountant");
+  const canViewPayrollReports = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "payroll", "view", "reports")
+    : role === "Administrator" || role === "HR Officer" || role === "Accountant");
+  const canViewPayrollPayslips = !isEmployee && (rolePermissions
+    ? hasPermission(rolePermissions, "payroll", "view", "payslips")
+    : role === "Administrator" || role === "HR Officer" || role === "Accountant");
 
   // Recent attendance
   const recentAttendance = [...displayAttendance]
@@ -164,25 +214,48 @@ export default function Dashboard({
   // =========================================================
   if (isEmployee) {
     const myDept = departments.find(d => d.id === ownEmp?.departmentId);
+    const myDeptHead = myDept?.headEmployeeId
+      ? employees.find(e => e.employeeId === myDept.headEmployeeId)
+      : undefined;
+    const reportingManagerLabel = ownEmp?.reportingManager || myDeptHead?.fullName || "HR Administration";
     const activeLeaveYear = companyConfig?.leaveYearConfig?.yearName || String(new Date().getFullYear());
     const annualLeaveType =
       companyConfig?.leaveTypesConfig?.find(t => t.name.toLowerCase().includes("annual") && t.status === "Active") ||
       companyConfig?.leaveTypesConfig?.find(t => t.status === "Active");
 
     let annualRemaining = 0;
-    let annualOpening = 0;
+    let annualAvailable = 0;
+    let annualCarriedForward = 0;
+    let annualUsed = 0;
     if (myEmpId && annualLeaveType) {
-      const bal = calculateEmployeeLeaveBalance(myEmpId, annualLeaveType, activeLeaveYear, displayLeaves);
+      const bal = calculateEmployeeLeaveBalance(myEmpId, annualLeaveType, activeLeaveYear, displayLeaves, 0, 0, {
+        employee: ownEmp,
+        leaveEntitlements,
+        leaveCarryOvers,
+        leaveAdjustments,
+      });
       annualRemaining = bal.remainingBalance;
-      annualOpening = bal.openingBalance;
+      annualAvailable = bal.totalAvailableLeave ?? (bal.openingBalance + bal.annualEntitlement + bal.carriedForwardBalance);
+      annualCarriedForward = bal.carriedForwardBalance;
+      annualUsed = bal.leaveUtilized;
     } else {
       const defaultAlloc = companyConfig?.leaveAllocations?.["Annual Leave"] ?? 20;
       const usedDays = displayLeaves
-        .filter(l => l.leaveType === "Annual Leave" && l.status !== "Cancelled")
+        .filter(l => l.leaveType === "Annual Leave" && l.status !== "Cancelled" && l.approvalStatus !== "Rejected")
         .reduce((sum, l) => sum + (l.daysCount || 0), 0);
-      annualOpening = defaultAlloc;
+      annualAvailable = defaultAlloc;
+      annualUsed = usedDays;
       annualRemaining = Math.max(0, defaultAlloc - usedDays);
     }
+
+    const totalUsedLeaveDays = displayLeaves
+      .filter(l => l.status !== "Cancelled" && l.approvalStatus !== "Rejected")
+      .reduce((sum, l) => sum + (l.daysCount || 0), 0);
+
+    const currentMonthPrefix = todayStr.substring(0, 7);
+    const monthAttendance = displayAttendance.filter(a => !a.isDeleted && a.date.startsWith(currentMonthPrefix));
+    const monthPresentDays = monthAttendance.filter(a => a.status === "Present" || a.status === "Late" || a.status === "Half Day").length;
+    const monthHoursTotal = Math.round(monthAttendance.reduce((s, a) => s + (a.workingHours || 0), 0) * 10) / 10;
 
     const myTodayAtt = todayDisplayAttendance[0] || recentAttendance[0];
     const myPayslips = myEmpId
@@ -191,6 +264,26 @@ export default function Dashboard({
           .sort((a, b) => (b.paymentDate || b.generatedDate || "").localeCompare(a.paymentDate || a.generatedDate || ""))
       : [];
     const latestPayslip = myPayslips[0];
+
+    const myClaims = myEmpId ? medicalExpenses.filter(m => m.employeeId === myEmpId) : [];
+    const myDependents = myEmpId ? familyMembers.filter(f => f.employeeId === myEmpId && f.status === "Active") : [];
+    const familyPoolLimit = companyConfig?.medicalPolicyConfig?.defaultFamilyAllocationETB || 100000;
+    const myFamilyClaimedETB = myClaims
+      .filter(m => m.beneficiaryType === "Family Member" && m.status !== "Rejected")
+      .reduce((s, m) => s + (m.amountETB || 0), 0);
+    const myTotalClaimedETB = myClaims
+      .filter(m => m.status !== "Rejected")
+      .reduce((s, m) => s + (m.amountETB || 0), 0);
+    const familyPoolRemaining = Math.max(0, familyPoolLimit - myFamilyClaimedETB);
+
+    const myActiveBenefits = myEmpId
+      ? employeeBenefits.filter(b => b.employeeId === myEmpId && b.status === "Active")
+      : [];
+    const insurancePlansCount = companyConfig?.benefitsPolicyConfig?.insurancePlans?.length || 0;
+    const welfareBenefitsCount = companyConfig?.benefitsPolicyConfig?.welfareBenefits?.length || 0;
+
+    const myTrainingCount = myEmpId ? trainingRecords.filter(t => t.employeeId === myEmpId).length : 0;
+    const myEvalCount = myEmpId ? performanceEvaluations.filter(e => e.employeeId === myEmpId && e.status !== "Draft").length : 0;
 
     const myPendingRequests = myEmpId
       ? hrRequests.filter(r => r.employeeId === myEmpId && r.status === "Pending")
@@ -209,70 +302,144 @@ export default function Dashboard({
       n => !n.isRead && !(currentUser && n.readByUserIds?.includes(currentUser.id))
     ).length;
 
+    const fullName = ownEmp?.fullName || currentUser?.fullName || "Staff Member";
+    const initials = fullName
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map(p => p[0].toUpperCase())
+      .join("") || "ER";
+
     return (
       <div className="space-y-6">
-        {/* Employee Welcome Header */}
-        <div className="bg-white rounded-xl border border-slate-200 p-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xs">
-          <div className="flex items-center gap-4">
-            <img
-              src={getCompanyLogoUrl(companyConfig)}
-              alt="Ethiopian Reinsurance S.C. Logo"
-              className="h-14 w-auto max-w-[96px] object-contain rounded-lg shrink-0 shadow-2xs"
-              referrerPolicy="no-referrer"
-            />
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-xl font-extrabold text-slate-800 tracking-tight">My Dashboard</h1>
-                {myEmpId && (
-                  <span className="text-[11px] font-bold bg-[#002B5B]/10 text-[#002B5B] border border-[#002B5B]/20 px-2.5 py-0.5 rounded-full">
-                    ID: {myEmpId}
+        {cloudHydrating && (
+          <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl px-4 py-2.5 text-xs font-semibold flex items-center gap-2">
+            <div className="h-3.5 w-3.5 border-2 border-sky-600 border-t-transparent rounded-full animate-spin" />
+            <span>Synchronizing your personal Ethio-Re HR records from cloud storage...</span>
+          </div>
+        )}
+
+        {/* Employee Personal Self-Service Header */}
+        <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-xs space-y-4">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <div className="flex items-center gap-4">
+              {ownEmp?.photoUrl ? (
+                <img
+                  src={ownEmp.photoUrl}
+                  alt={fullName}
+                  className="h-16 w-16 rounded-full object-cover border-2 border-[#FED100] shadow-xs shrink-0"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <div className="h-16 w-16 rounded-full bg-[#002B5B] text-white flex items-center justify-center font-black text-lg border-2 border-[#FED100] shadow-xs shrink-0">
+                  {initials}
+                </div>
+              )}
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h1 className="text-xl font-extrabold text-slate-800 tracking-tight">{fullName}</h1>
+                  {myEmpId && (
+                    <span className="text-[11px] font-bold bg-[#002B5B]/10 text-[#002B5B] border border-[#002B5B]/20 px-2.5 py-0.5 rounded-full font-mono">
+                      {myEmpId}
+                    </span>
+                  )}
+                  <span
+                    className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                      ownEmp?.status === "Inactive"
+                        ? "bg-rose-50 text-rose-700 border-rose-200"
+                        : "bg-emerald-50 text-emerald-800 border-emerald-200"
+                    }`}
+                  >
+                    {ownEmp?.status || currentUser?.status || "Active"}
                   </span>
-                )}
+                </div>
+                <p className="text-xs text-slate-600 font-semibold mt-1">
+                  {ownEmp?.position || "Staff Member"} • {myDept?.name || ownEmp?.departmentId || "Ethiopian Reinsurance S.C."}
+                </p>
               </div>
-              <p className="text-xs text-slate-500 mt-1">
-                Welcome, <span className="font-bold text-slate-700">{ownEmp?.fullName || currentUser?.fullName}</span>
-                {ownEmp ? ` • ${ownEmp.position} (${myDept?.name || "Department"})` : ""} • Date:{" "}
-                <span className="font-bold text-slate-700">{todayStr}</span>
-              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <img
+                src={getCompanyLogoUrl(companyConfig)}
+                alt="Ethiopian Reinsurance S.C. Logo"
+                className="h-10 w-auto max-w-[80px] object-contain rounded shrink-0"
+                referrerPolicy="no-referrer"
+              />
+              <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px] px-3 py-1 rounded-full">
+                Employee Self-Service
+              </span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px] px-3 py-1 rounded-full">
-              Employee Self-Service
-            </span>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-3 border-t border-slate-100 text-xs">
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Employee ID</span>
+              <span className="font-mono font-bold text-slate-800">{myEmpId || "Pending Link"}</span>
+            </div>
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Job Title</span>
+              <span className="font-bold text-slate-800">{ownEmp?.position || "-"}</span>
+            </div>
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Department</span>
+              <span className="font-bold text-slate-800">{myDept?.name || ownEmp?.departmentId || "-"}</span>
+            </div>
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Hire Date</span>
+              <span className="font-bold text-slate-800">{ownEmp?.hireDate || "-"}</span>
+            </div>
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Official Email</span>
+              <span className="font-semibold text-[#002B5B] truncate block">{ownEmp?.email || currentUser?.email || "-"}</span>
+            </div>
+            <div>
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Reporting Manager</span>
+              <span className="font-bold text-slate-800">{reportingManagerLabel}</span>
+            </div>
           </div>
         </div>
 
-        {/* 4 ESS KPI Cards */}
+        {/* 8 ESS Summary Blocks */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
             <div className="h-11 w-11 bg-blue-50 text-[#002B5B] rounded-xl flex items-center justify-center shrink-0 border border-blue-100">
               <CalendarDays className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Leave Balance ({activeLeaveYear})</p>
-              <p className="text-xl font-black text-slate-800">{annualRemaining} <span className="text-xs font-semibold text-slate-500">/ {annualOpening} days</span></p>
-              <p className="text-[11px] text-slate-500 font-medium">{displayLeaves.filter(l => l.status === "Active").length} active request(s)</p>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Annual Leave Balance ({activeLeaveYear})</p>
+              <p className="text-xl font-black text-slate-800">{annualRemaining} <span className="text-xs font-semibold text-slate-500">/ {annualAvailable} days</span></p>
+              <p className="text-[11px] text-slate-500 font-medium">{annualUsed} annual day(s) utilized</p>
             </div>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
+            <div className="h-11 w-11 bg-amber-50 text-amber-700 rounded-xl flex items-center justify-center shrink-0 border border-amber-100">
+              <ClipboardList className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Leave Taken &amp; Carry-Over</p>
+              <p className="text-xl font-black text-slate-800">{totalUsedLeaveDays} <span className="text-xs font-semibold text-slate-500">used days</span></p>
+              <p className="text-[11px] text-slate-500 font-medium">{annualCarriedForward} day(s) carried over</p>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
             <div className="h-11 w-11 bg-emerald-50 text-emerald-600 rounded-xl flex items-center justify-center shrink-0 border border-emerald-100">
               <Clock className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Attendance Status</p>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Attendance Summary</p>
               <p className="text-lg font-black text-slate-800">
                 {todayDisplayAttendance[0] ? todayDisplayAttendance[0].status : (myTodayAtt ? `Last: ${myTodayAtt.status}` : "Not Logged")}
               </p>
               <p className="text-[11px] text-slate-500 font-medium">
-                {myTodayAtt ? `${myTodayAtt.date} (${myTodayAtt.checkInTime || "--:--"})` : "No check-in recorded"}
+                {monthPresentDays} day(s) • {monthHoursTotal} hrs this month
               </p>
             </div>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-4">
-            <div className="h-11 w-11 bg-amber-50 text-amber-600 rounded-xl flex items-center justify-center shrink-0 border border-amber-100">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
+            <div className="h-11 w-11 bg-sky-50 text-sky-700 rounded-xl flex items-center justify-center shrink-0 border border-sky-100">
               <DollarSign className="h-5 w-5" />
             </div>
             <div>
@@ -286,16 +453,57 @@ export default function Dashboard({
             </div>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
+            <div className="h-11 w-11 bg-rose-50 text-rose-600 rounded-xl flex items-center justify-center shrink-0 border border-rose-100">
+              <HeartPulse className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Medical Benefit Summary</p>
+              <p className="text-lg font-black text-slate-800">{familyPoolRemaining.toLocaleString()} <span className="text-xs font-semibold text-slate-500">ETB left</span></p>
+              <p className="text-[11px] text-slate-500 font-medium">
+                {myTotalClaimedETB.toLocaleString()} ETB claimed • {myDependents.length} dependent(s)
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
+            <div className="h-11 w-11 bg-teal-50 text-teal-700 rounded-xl flex items-center justify-center shrink-0 border border-teal-100">
+              <Shield className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Insurance &amp; Welfare</p>
+              <p className="text-lg font-black text-slate-800">
+                {myActiveBenefits.length + insurancePlansCount} Active Plans
+              </p>
+              <p className="text-[11px] text-slate-500 font-medium">
+                {insurancePlansCount} group insurance • {welfareBenefitsCount} welfare programs
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
+            <div className="h-11 w-11 bg-purple-50 text-purple-700 rounded-xl flex items-center justify-center shrink-0 border border-purple-100">
+              <Award className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Training &amp; Performance</p>
+              <p className="text-lg font-black text-slate-800">
+                {myTrainingCount} Courses • {myEvalCount} Reviews
+              </p>
+              <p className="text-[11px] text-slate-500 font-medium">Development &amp; certificates</p>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3.5">
             <div className="h-11 w-11 bg-indigo-50 text-indigo-600 rounded-xl flex items-center justify-center shrink-0 border border-indigo-100">
               <Bell className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Requests &amp; Alerts</p>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Pending HR Requests</p>
               <p className="text-lg font-black text-slate-800">
                 {myPendingRequests.length} Pending • {unreadNotifCount} Unread
               </p>
-              <p className="text-[11px] text-slate-500 font-medium">Self-service activity</p>
+              <p className="text-[11px] text-slate-500 font-medium">Self-service requests &amp; alerts</p>
             </div>
           </div>
         </div>
@@ -317,16 +525,16 @@ export default function Dashboard({
               </button>
             )}
 
-            {hasPermission(rolePermissions, "leaves", "view", "apply") && (
+            {hasPermission(rolePermissions, "leaves", "view", "balances") && (
               <button
-                onClick={() => onNavigate("leaves_apply")}
+                onClick={() => onNavigate("leaves_balances")}
                 className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-center transition-all group cursor-pointer"
               >
                 <div className="h-9 w-9 rounded-full bg-slate-100 group-hover:bg-[#002B5B] group-hover:text-white text-[#002B5B] flex items-center justify-center mb-2 transition-all">
                   <CalendarDays className="h-4 w-4" />
                 </div>
-                <span className="text-xs font-bold text-slate-700">Apply for Leave</span>
-                <span className="text-[10px] text-slate-400 mt-0.5">Submit leave form</span>
+                <span className="text-xs font-bold text-slate-700">My Leave Balance</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Balances &amp; history</span>
               </button>
             )}
 
@@ -338,7 +546,7 @@ export default function Dashboard({
                 <div className="h-9 w-9 rounded-full bg-slate-100 group-hover:bg-[#002B5B] group-hover:text-white text-[#002B5B] flex items-center justify-center mb-2 transition-all">
                   <DollarSign className="h-4 w-4" />
                 </div>
-                <span className="text-xs font-bold text-slate-700">My Payslips</span>
+                <span className="text-xs font-bold text-slate-700">Payslip</span>
                 <span className="text-[10px] text-slate-400 mt-0.5">Salary &amp; tax</span>
               </button>
             )}
@@ -379,6 +587,45 @@ export default function Dashboard({
                 </div>
                 <span className="text-xs font-bold text-slate-700">Notifications</span>
                 <span className="text-[10px] text-slate-400 mt-0.5">{unreadNotifCount} unread alert(s)</span>
+              </button>
+            )}
+
+            {hasPermission(rolePermissions, "medical", "view") && (
+              <button
+                onClick={() => onNavigate("medical_dashboard")}
+                className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-center transition-all group cursor-pointer"
+              >
+                <div className="h-9 w-9 rounded-full bg-slate-100 group-hover:bg-[#002B5B] group-hover:text-white text-[#002B5B] flex items-center justify-center mb-2 transition-all">
+                  <HeartPulse className="h-4 w-4" />
+                </div>
+                <span className="text-xs font-bold text-slate-700">Benefits &amp; Medical</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Claims &amp; insurance</span>
+              </button>
+            )}
+
+            {hasPermission(rolePermissions, "training", "view") && (
+              <button
+                onClick={() => onNavigate("training_training_history")}
+                className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-center transition-all group cursor-pointer"
+              >
+                <div className="h-9 w-9 rounded-full bg-slate-100 group-hover:bg-[#002B5B] group-hover:text-white text-[#002B5B] flex items-center justify-center mb-2 transition-all">
+                  <Award className="h-4 w-4" />
+                </div>
+                <span className="text-xs font-bold text-slate-700">Training &amp; Performance</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Reviews &amp; courses</span>
+              </button>
+            )}
+
+            {hasPermission(rolePermissions, "help", "view") && (
+              <button
+                onClick={() => onNavigate("help")}
+                className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-center transition-all group cursor-pointer"
+              >
+                <div className="h-9 w-9 rounded-full bg-slate-100 group-hover:bg-[#002B5B] group-hover:text-white text-[#002B5B] flex items-center justify-center mb-2 transition-all">
+                  <Info className="h-4 w-4" />
+                </div>
+                <span className="text-xs font-bold text-slate-700">Help Center</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">User guide &amp; FAQ</span>
               </button>
             )}
 
@@ -451,7 +698,7 @@ export default function Dashboard({
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
               <h3 className="font-bold text-xs text-slate-800 uppercase tracking-wider flex items-center gap-2">
                 <CalendarDays className="h-4 w-4 text-[#002B5B]" />
-                My Leave Requests
+                My Leave History
               </h3>
               {hasPermission(rolePermissions, "leaves", "view") && (
                 <button
@@ -464,7 +711,7 @@ export default function Dashboard({
             </div>
             <div className="p-2 overflow-y-auto flex-1 divide-y divide-slate-100">
               {recentLeaves.length === 0 ? (
-                <div className="text-center py-12 text-slate-400 text-xs">No leave requests submitted yet.</div>
+                <div className="text-center py-12 text-slate-400 text-xs">No leave records registered yet.</div>
               ) : (
                 recentLeaves.map(l => (
                   <div key={l.id} className="p-3 hover:bg-slate-50 transition-colors flex justify-between items-center text-xs">
@@ -559,6 +806,12 @@ export default function Dashboard({
               <span>Read-Only Auditor</span>
             </span>
           )}
+          {role === "Accountant" && (
+            <span className="bg-emerald-100 text-emerald-900 border border-emerald-300 font-extrabold text-[10px] uppercase px-2.5 py-1 rounded-full flex items-center gap-1">
+              <DollarSign className="h-3.5 w-3.5 text-emerald-700" />
+              <span>Finance &amp; Payroll</span>
+            </span>
+          )}
           <div className="text-xs bg-slate-100 border px-3 py-1.5 rounded-lg text-slate-600 font-semibold">
             Signed in: <span className="text-primary-custom capitalize font-bold">{role}</span>
           </div>
@@ -567,55 +820,77 @@ export default function Dashboard({
 
       {/* Stats Cards Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
-          <div className="h-10 w-10 bg-blue-50 text-blue-600 rounded-lg flex items-center justify-center shrink-0 border border-blue-100">
-            <Users className="h-5 w-5" />
+        {canViewEmployees && (
+          <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+            <div className="h-10 w-10 bg-blue-50 text-blue-600 rounded-lg flex items-center justify-center shrink-0 border border-blue-100">
+              <Users className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Active Employees</p>
+              <p className="text-xl font-black text-slate-800">{totalEmployeesCount}</p>
+            </div>
           </div>
-          <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Active Employees</p>
-            <p className="text-xl font-black text-slate-800">{totalEmployeesCount}</p>
-          </div>
-        </div>
+        )}
 
-        <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
-          <div className="h-10 w-10 bg-slate-50 text-slate-600 rounded-lg flex items-center justify-center shrink-0 border border-slate-200">
-            <Landmark className="h-5 w-5" />
+        {canViewDepartments && (
+          <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+            <div className="h-10 w-10 bg-slate-50 text-slate-600 rounded-lg flex items-center justify-center shrink-0 border border-slate-200">
+              <Landmark className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Departments</p>
+              <p className="text-xl font-black text-slate-800">{activeDepartmentsCount}</p>
+            </div>
           </div>
-          <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Departments</p>
-            <p className="text-xl font-black text-slate-800">{activeDepartmentsCount}</p>
-          </div>
-        </div>
+        )}
 
-        <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
-          <div className="h-10 w-10 bg-emerald-50 text-emerald-600 rounded-lg flex items-center justify-center shrink-0 border border-emerald-100">
-            <UserCheck className="h-5 w-5" />
-          </div>
-          <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Present Today</p>
-            <p className="text-xl font-black text-slate-800">{presentTodayCount}</p>
-          </div>
-        </div>
+        {canViewAttendance && (
+          <>
+            <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+              <div className="h-10 w-10 bg-emerald-50 text-emerald-600 rounded-lg flex items-center justify-center shrink-0 border border-emerald-100">
+                <UserCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Present Today</p>
+                <p className="text-xl font-black text-slate-800">{presentTodayCount}</p>
+              </div>
+            </div>
 
-        <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
-          <div className="h-10 w-10 bg-rose-50 text-rose-600 rounded-lg flex items-center justify-center shrink-0 border border-rose-100">
-            <UserX className="h-5 w-5" />
-          </div>
-          <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Absent Today</p>
-            <p className="text-xl font-black text-slate-800">{absentTodayCount}</p>
-          </div>
-        </div>
+            <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+              <div className="h-10 w-10 bg-rose-50 text-rose-600 rounded-lg flex items-center justify-center shrink-0 border border-rose-100">
+                <UserX className="h-5 w-5" />
+              </div>
+              <div>
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Absent Today</p>
+                <p className="text-xl font-black text-slate-800">{absentTodayCount}</p>
+              </div>
+            </div>
+          </>
+        )}
 
-        <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
-          <div className="h-10 w-10 bg-amber-50 text-amber-600 rounded-lg flex items-center justify-center shrink-0 border border-amber-100">
-            <CalendarDays className="h-5 w-5" />
+        {canViewLeaves && (
+          <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+            <div className="h-10 w-10 bg-amber-50 text-amber-600 rounded-lg flex items-center justify-center shrink-0 border border-amber-100">
+              <CalendarDays className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">On Leave Today</p>
+              <p className="text-xl font-black text-slate-800">{leaveTodayCount}</p>
+            </div>
           </div>
-          <div>
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">On Leave Today</p>
-            <p className="text-xl font-black text-slate-800">{leaveTodayCount}</p>
+        )}
+
+        {canViewPayroll && (
+          <div className="bg-white rounded-lg border border-slate-200 p-4 flex items-center gap-4">
+            <div className="h-10 w-10 bg-emerald-50 text-emerald-700 rounded-lg flex items-center justify-center shrink-0 border border-emerald-100">
+              <DollarSign className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Issued Payslips</p>
+              <p className="text-xl font-black text-slate-800">{payslips.length}</p>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Admin / Auditor Extra Metrics Panel */}
@@ -643,10 +918,14 @@ export default function Dashboard({
       )}
 
       {/* Quick Actions Panel */}
-      {(canCreateEmployees || canCreateAttendance || canCreateLeave || canViewEmployees || canViewReports) && (
+      {(canCreateEmployees || canCreateAttendance || canCreateLeave || canViewEmployees || canViewReports || canViewPayroll) && (
         <div>
           <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">
-            {role === "Auditor" ? "Audit Navigation Shortcuts" : "Quick HR Actions"}
+            {role === "Auditor"
+              ? "Audit Navigation Shortcuts"
+              : role === "Accountant"
+              ? "Finance & Payroll Shortcuts"
+              : "Quick HR Actions"}
           </p>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {canCreateEmployees && (
@@ -677,7 +956,7 @@ export default function Dashboard({
               </button>
             )}
 
-            {canCreateLeave && (
+            {canRegisterLeave && (
               <button 
                 onClick={onOpenQuickRegisterLeave}
                 className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-center transition-all group"
@@ -687,7 +966,21 @@ export default function Dashboard({
                   <CalendarDays className="h-4 w-4" />
                 </div>
                 <span className="text-xs font-bold text-slate-700">Register Leave</span>
-                <span className="text-[10px] text-slate-400 mt-0.5">Book leave directly</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Record HR-approved leave</span>
+              </button>
+            )}
+
+            {canViewPayroll && (
+              <button
+                onClick={() => onNavigate(canViewPayrollReports ? "payroll:reports" : canViewPayrollPayslips ? "payroll:payslips" : "payroll")}
+                className="flex flex-col items-center justify-center p-4 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-center transition-all group"
+                id="qa-view-payroll"
+              >
+                <div className="h-8 w-8 rounded-full bg-slate-100 group-hover:bg-primary-custom group-hover:text-white text-primary-custom flex items-center justify-center mb-2 transition-all">
+                  <DollarSign className="h-4 w-4" />
+                </div>
+                <span className="text-xs font-bold text-slate-700">{canViewPayrollReports ? "Payroll Reports" : "Payroll Center"}</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Statements &amp; payslips</span>
               </button>
             )}
 
@@ -701,7 +994,7 @@ export default function Dashboard({
                   <Users className="h-4 w-4" />
                 </div>
                 <span className="text-xs font-bold text-slate-700">Employee Directory</span>
-                <span className="text-[10px] text-slate-400 mt-0.5">Audit personnel folders</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">View personnel profiles</span>
               </button>
             )}
 
@@ -715,7 +1008,7 @@ export default function Dashboard({
                   <FileSpreadsheet className="h-4 w-4" />
                 </div>
                 <span className="text-xs font-bold text-slate-700">View Reports</span>
-                <span className="text-[10px] text-slate-400 mt-0.5">Extract audit reports</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">Extract authorized reports</span>
               </button>
             )}
           </div>
@@ -723,8 +1016,16 @@ export default function Dashboard({
       )}
 
       {/* Lists Section: Attendance vs. Leaves (vs. Activity Logs if permitted) */}
-      <div className={`grid grid-cols-1 ${canViewAuditLogs ? "lg:grid-cols-3" : "lg:grid-cols-2"} gap-6`}>
+      {(canViewAttendance || canViewLeaves || canViewAuditLogs || canViewPayrollPayslips) && (
+      <div className={`grid grid-cols-1 ${
+        [canViewAttendance, canViewLeaves, canViewAuditLogs].filter(Boolean).length >= 3
+          ? "lg:grid-cols-3"
+          : [canViewAttendance, canViewLeaves, canViewAuditLogs].filter(Boolean).length === 2
+          ? "lg:grid-cols-2"
+          : ""
+      } gap-6`}>
         {/* Recent Attendance */}
+        {canViewAttendance && (
         <div className="bg-white rounded-lg border border-slate-200 overflow-hidden flex flex-col h-[380px]">
           <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
             <h3 className="font-bold text-xs text-slate-800 uppercase tracking-wider flex items-center gap-2">
@@ -771,8 +1072,10 @@ export default function Dashboard({
             )}
           </div>
         </div>
+        )}
 
         {/* Recent Leaves */}
+        {canViewLeaves && (
         <div className="bg-white rounded-lg border border-slate-200 overflow-hidden flex flex-col h-[380px]">
           <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
             <h3 className="font-bold text-xs text-slate-800 uppercase tracking-wider flex items-center gap-2">
@@ -821,6 +1124,7 @@ export default function Dashboard({
             )}
           </div>
         </div>
+        )}
 
         {/* Recent Admin Logs - Permitted roles */}
         {canViewAuditLogs && (
@@ -858,6 +1162,7 @@ export default function Dashboard({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

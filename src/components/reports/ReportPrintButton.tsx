@@ -14,6 +14,7 @@ export interface ReportPrintButtonProps {
   className?: string;
   disabled?: boolean;
   id?: string;
+  onPrint?: () => void;
   onError?: (message: string) => void;
 }
 
@@ -27,6 +28,7 @@ export default function ReportPrintButton({
   className,
   disabled = false,
   id,
+  onPrint,
   onError,
 }: ReportPrintButtonProps) {
   const [isPrinting, setIsPrinting] = useState(false);
@@ -51,6 +53,7 @@ export default function ReportPrintButton({
       } else {
         window.print();
       }
+      onPrint?.();
     } catch (err: any) {
       const msg = err?.message || "Unable to prepare report for printing.";
       if (onError) {

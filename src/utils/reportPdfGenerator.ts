@@ -40,7 +40,7 @@ export async function generateReportPdf(
   const primaryRgb = hexToRgb(companyConfig?.branding?.primaryColor, [0, 43, 91]);
   const accentRgb = hexToRgb(companyConfig?.branding?.accentColor, [254, 209, 0]);
 
-  const orientation = payload.payslipData
+  const orientation = payload.payslipData || payload.approvedSalaryData
     ? "portrait"
     : resolveReportOrientation(payload.orientation, payload.columns.length);
 
@@ -282,6 +282,72 @@ export async function generateReportPdf(
       cursorY + 14.5,
       { align: "right" }
     );
+  } else if (payload.approvedSalaryData) {
+    const rec = payload.approvedSalaryData;
+    const currency = rec.currency || "ETB";
+
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(marginX, cursorY, contentWidth, 26, 2, 2, "FD");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text("EMPLOYEE ID & NAME", marginX + 4, cursorY + 5);
+    doc.text("DEPARTMENT & EFFECTIVE STATUS", marginX + contentWidth / 2 + 4, cursorY + 5);
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${rec.employeeName} (${rec.employeeId})`, marginX + 4, cursorY + 11);
+    doc.text(rec.department, marginX + contentWidth / 2 + 4, cursorY + 11);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`${rec.position} • ${rec.adjustmentType}`, marginX + 4, cursorY + 16.5);
+    doc.text(`Effective: ${rec.effectiveDate} • ${rec.approvalStatus} (${rec.applicationStatus})`, marginX + contentWidth / 2 + 4, cursorY + 16.5);
+
+    doc.setFontSize(7.5);
+    doc.text(`Approved: ${rec.approvalDate || "-"} • Applied: ${rec.processingDate || "-"}`, marginX + 4, cursorY + 22);
+    doc.text(`Approved By: ${rec.approvedBy || "-"}`, marginX + contentWidth / 2 + 4, cursorY + 22);
+
+    cursorY += 32;
+
+    const salaryRows: (string | number)[][] = [
+      ["Approved Official Basic Salary", `${rec.basicSalary.toLocaleString()} ${currency}`],
+      ...rec.allowances.map((a) => [a.name, `${a.amount.toLocaleString()} ${currency}`]),
+    ];
+
+    autoTable(doc, {
+      startY: cursorY,
+      margin: { left: marginX, right: marginX },
+      head: [["Approved Official Salary Structure Component", `Amount (${currency})`]],
+      body: salaryRows,
+      foot: [["Total Configured Gross Salary (Before Payroll Deductions)", `${rec.totalConfiguredGross.toLocaleString()} ${currency}`]],
+      theme: "grid",
+      headStyles: { fillColor: primaryRgb, textColor: 255, fontSize: 8.5, fontStyle: "bold" },
+      footStyles: { fillColor: [236, 253, 245], textColor: [6, 78, 59], fontSize: 8.5, fontStyle: "bold" },
+      styles: { fontSize: 8.5, cellPadding: 2.8 },
+      columnStyles: { 1: { halign: "right" } },
+      rowPageBreak: "avoid",
+    });
+
+    cursorY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || cursorY) + 8;
+
+    doc.setFillColor(255, 251, 235);
+    doc.setDrawColor(253, 230, 138);
+    const noticeLines = doc.splitTextToSize(rec.noticeText, contentWidth - 10);
+    const boxH = Math.max(16, 8 + noticeLines.length * 4);
+    doc.roundedRect(marginX, cursorY, contentWidth, boxH, 2, 2, "FD");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8);
+    doc.setTextColor(146, 64, 14);
+    doc.text("STATUTORY PAYROLL PROCESSING NOTICE", marginX + 5, cursorY + 5.5);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.8);
+    doc.setTextColor(120, 53, 15);
+    doc.text(noticeLines, marginX + 5, cursorY + 10);
   } else {
     // 5. Summary Metrics Strip (if provided)
     if (payload.summaryMetrics && payload.summaryMetrics.length > 0) {

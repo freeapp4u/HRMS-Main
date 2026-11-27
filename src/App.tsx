@@ -6,8 +6,19 @@ import {
   syncRecordToFirestore,
   deleteRecordFromFirestore,
   syncBatchRecordsToFirestore,
-  hydrateWorkspaceFromFirestore
+  commitLeaveLedgerBatch,
+  hydrateWorkspaceFromFirestore,
+  syncUserInviteToFirestore,
+  deleteUserInviteFromFirestore,
+  fetchOwnUserInvite,
+  bindOwnUidToEmployeeDoc
 } from "./firebaseSync";
+import {
+  fetchCandidateEmployeesFromFirestore,
+  resolveEmployeeLinkCandidates,
+  normalizeEmail,
+  NO_MATCHING_EMPLOYEE_MSG
+} from "./utils/employeeLinkingService";
 import { collection, onSnapshot, doc, getDoc, getDocs, query, where, updateDoc } from "firebase/firestore";
 import type { MultiFactorResolver } from "firebase/auth";
 import { 
@@ -27,19 +38,30 @@ import {
   handleFirestoreError,
   getFirebaseErrorMessage,
   subscribeFirestoreErrorNotices,
+  setActiveFirebaseUserRole,
   verifyFirebaseConnection,
   FirestoreErrorInfo,
   OperationType
 } from "./firebase";
 import { 
   User, Department, Employee, AttendanceRecord, LeaveRecord, 
+  LeaveEntitlement, EmployeeLeaveBalance, LeaveCarryOverRecord, LeaveBalanceAdjustment, LeaveImportLog, LeaveTypeConfig,
   PublicHoliday, CompanyConfig, ActivityLog, UserRole, AccountStatus,
   FamilyMember, MedicalExpense,
   SalaryComponent, TaxConfiguration, PayrollPeriod, EmployeeSalaryStructure,
   PayrollRecord, Payslip, PayslipDistributionLog, PayrollApproval, PayrollImportLog, PayrollSettings,
   EmailActivityLog, SystemRole, RolePermissions,
-  HRRequest, EmployeeNotification, DriveAssociation
+  HRRequest, EmployeeNotification, DriveAssociation,
+  SalaryAdjustmentRequest, SalaryAdjustmentType, SalaryAdjustmentDocument, PayslipAccessLog,
+  TrainingRecord, PerformanceEvaluation, EmployeeBenefit
 } from "./types";
+import type { LeaveCsvImportCommitPlan } from "./utils/leaveCsvImport";
+import {
+  calculateEmployeeLeaveBalance,
+  computeAllEmployeeLeaveBalances,
+  inferLeaveYear,
+} from "./utils/leaveUtils";
+import { DEFAULT_COMPANY_CONFIG } from "./initialData";
 import {
   DEFAULT_ROLES,
   getDefaultRolePermissions,
@@ -56,7 +78,6 @@ import {
   getFirstPermittedTab as resolveFirstPermittedTab,
   resolveCanonicalTab
 } from "./utils/navigationUtils";
-import { EMPLOYEE_BLOCKED_ADMIN_MODULES } from "./config/permissions";
 import { getCompanyLogoUrl, getOfficialLogoUrl } from "./utils/reportBranding";
 
 // Component Imports
@@ -92,6 +113,13 @@ import {
   validateForgotPasswordForm,
   focusFirstInvalidField,
 } from "./utils/validation";
+import {
+  saveSalaryAdjustmentRequest,
+  executeSalaryAdjustmentDecision,
+  processDueScheduledAdjustments,
+  todayIsoDate,
+  nowIsoTimestamp,
+} from "./utils/salaryAdjustmentService";
 
 const AUTHORIZED_ADMIN_EXCEPTIONS = [
   "contactesfaye@gmail.com",
@@ -119,6 +147,12 @@ export default function App() {
   const [holidays, setHolidays] = useState<PublicHoliday[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [leaves, setLeaves] = useState<LeaveRecord[]>([]);
+  const [leaveEntitlements, setLeaveEntitlements] = useState<LeaveEntitlement[]>([]);
+  const [leaveBalances, setLeaveBalances] = useState<EmployeeLeaveBalance[]>([]);
+  const [leaveCarryOvers, setLeaveCarryOvers] = useState<LeaveCarryOverRecord[]>([]);
+  const [leaveAdjustments, setLeaveAdjustments] = useState<LeaveBalanceAdjustment[]>([]);
+  const [leaveAuditLogs, setLeaveAuditLogs] = useState<ActivityLog[]>([]);
+  const [leaveImportLogs, setLeaveImportLogs] = useState<LeaveImportLog[]>([]);
   const [familyMembers, setFamilyMembers] = useState<FamilyMember[]>([]);
   const [medicalExpenses, setMedicalExpenses] = useState<MedicalExpense[]>([]);
   const [config, setConfig] = useState<CompanyConfig | null>(null);
@@ -133,6 +167,7 @@ export default function App() {
   const [taxConfig, setTaxConfig] = useState<TaxConfiguration | null>(null);
   const [payrollPeriods, setPayrollPeriods] = useState<PayrollPeriod[]>([]);
   const [salaryStructures, setSalaryStructures] = useState<EmployeeSalaryStructure[]>([]);
+  const [salaryAdjustments, setSalaryAdjustments] = useState<SalaryAdjustmentRequest[]>([]);
   const [payrollRecords, setPayrollRecords] = useState<PayrollRecord[]>([]);
   const [payslips, setPayslips] = useState<Payslip[]>([]);
   const [payslipDistributionLogs, setPayslipDistributionLogs] = useState<PayslipDistributionLog[]>([]);
@@ -142,6 +177,10 @@ export default function App() {
   const [hrRequests, setHrRequests] = useState<HRRequest[]>([]);
   const [notifications, setNotifications] = useState<EmployeeNotification[]>([]);
   const [driveAssociations, setDriveAssociations] = useState<DriveAssociation[]>([]);
+  const [trainingRecords, setTrainingRecords] = useState<TrainingRecord[]>([]);
+  const [performanceEvaluations, setPerformanceEvaluations] = useState<PerformanceEvaluation[]>([]);
+  const [employeeBenefits, setEmployeeBenefits] = useState<EmployeeBenefit[]>([]);
+  const [initError, setInitError] = useState<string | null>(null);
 
   const parseLocationRoute = () => {
     const rawHash = window.location.hash.replace(/^#/, "");
@@ -232,54 +271,98 @@ export default function App() {
   const [mfaPendingPassword, setMfaPendingPassword] = useState("");
   const [cloudHydrating, setCloudHydrating] = useState(false);
   const [firebaseNotice, setFirebaseNotice] = useState<FirestoreErrorInfo | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [verifiedAuthUid, setVerifiedAuthUid] = useState<string | null>(null);
+  const autoScheduledAdjRanRef = useRef<string>("");
+  const isAuthenticatingRef = useRef(false);
+  const sessionRestoredForUidRef = useRef<string | null>(null);
 
   // Load state from local storage on mount
   useEffect(() => {
-    const rawState = loadState();
-    
-    // Dynamically apply High Density branding theme on first mount
-    if (rawState.config && rawState.config.branding && rawState.config.branding.primaryColor === "#0F2942") {
-      rawState.config.branding.primaryColor = "#002B5B";
-      rawState.config.branding.secondaryColor = "#001F44";
-      saveState({ config: rawState.config });
+    try {
+      const rawState = loadState();
+      
+      // Dynamically apply High Density branding theme on first mount
+      if (rawState.config && rawState.config.branding && rawState.config.branding.primaryColor === "#0F2942") {
+        rawState.config.branding.primaryColor = "#002B5B";
+        rawState.config.branding.secondaryColor = "#001F44";
+        saveState({ config: rawState.config });
+      }
+
+      const state =
+        rawState.currentUser?.role === "Employee"
+          ? scopeAppStateForEmployee(rawState, rawState.currentUser.employeeId, rawState.currentUser)
+          : rawState;
+
+      setUsers(state.users || []);
+      setDepartments(state.departments || []);
+      setEmployees(state.employees || []);
+      setHolidays(state.holidays || []);
+      setAttendance(state.attendance || []);
+      setLeaves(state.leaves || []);
+      setLeaveEntitlements(state.leaveEntitlements || []);
+      setLeaveBalances(state.leaveBalances || []);
+      setLeaveCarryOvers(state.leaveCarryOvers || []);
+      setLeaveAdjustments(state.leaveAdjustments || []);
+      setLeaveAuditLogs(state.leaveAuditLogs || []);
+      setLeaveImportLogs(state.leaveImportLogs || []);
+      setFamilyMembers(state.familyMembers || []);
+      setMedicalExpenses(state.medicalExpenses || []);
+      setConfig(state.config || DEFAULT_COMPANY_CONFIG);
+      setLogs(state.logs || []);
+      setEmailLogs(state.emailLogs || []);
+      setCurrentUser(state.currentUser || null);
+
+      // Load payroll state
+      setSalaryComponents(state.salaryComponents || []);
+      setTaxConfig(state.taxConfig || null);
+      setPayrollPeriods(state.payrollPeriods || []);
+      setSalaryStructures(state.salaryStructures || []);
+      setSalaryAdjustments(state.salaryAdjustments || []);
+      setPayrollRecords(state.payrollRecords || []);
+      setPayslips(state.payslips || []);
+      setPayslipDistributionLogs(state.payslipDistributionLogs || []);
+      setPayrollApprovals(state.payrollApprovals || []);
+      setPayrollImportLogs(state.payrollImportLogs || []);
+      setPayrollSettings(state.payrollSettings || null);
+      const existingRoles = state.roles || [];
+      const roleMap = new Map<string, SystemRole>();
+      DEFAULT_ROLES.forEach(dr => roleMap.set(dr.id, dr));
+      existingRoles.forEach(rr => {
+        if (rr && rr.id) {
+          const isSys = DEFAULT_ROLES.some(dr => dr.id === rr.id);
+          roleMap.set(rr.id, { ...rr, isSystem: isSys || rr.isSystem });
+        }
+      });
+      const mergedRoles = Array.from(roleMap.values());
+
+      const permMap = new Map<string, RolePermissions>();
+      mergedRoles.forEach(r => permMap.set(r.id, enforceAdminSafeguard(getDefaultRolePermissions(r.id))));
+      (state.rolePermissions || []).forEach(p => {
+        if (p && p.roleId) {
+          permMap.set(p.roleId, enforceAdminSafeguard(normalizeRolePermissions(p)));
+        }
+      });
+      const mergedRolePerms = Array.from(permMap.values());
+
+      setRoles(mergedRoles);
+      setRolePermissions(mergedRolePerms);
+      setHrRequests(state.hrRequests || []);
+      setNotifications(state.notifications || []);
+      setDriveAssociations(state.driveAssociations || []);
+      setTrainingRecords(state.trainingRecords || []);
+      setPerformanceEvaluations(state.performanceEvaluations || []);
+      setEmployeeBenefits(state.employeeBenefits || []);
+      setInitError(null);
+    } catch (err: any) {
+      console.error("Initialization error in Ethio-Re HRMS:", err);
+      setConfig(DEFAULT_COMPANY_CONFIG);
+      setRoles(DEFAULT_ROLES);
+      setRolePermissions(DEFAULT_ROLES.map(r => enforceAdminSafeguard(getDefaultRolePermissions(r.id))));
+      setInitError(err?.message || "Failed to load local workspace configuration. Loaded defaults.");
+    } finally {
+      setLoading(false);
     }
-
-    const state =
-      rawState.currentUser?.role === "Employee"
-        ? scopeAppStateForEmployee(rawState, rawState.currentUser.employeeId, rawState.currentUser)
-        : rawState;
-
-    setUsers(state.users);
-    setDepartments(state.departments);
-    setEmployees(state.employees);
-    setHolidays(state.holidays);
-    setAttendance(state.attendance);
-    setLeaves(state.leaves);
-    setFamilyMembers(state.familyMembers || []);
-    setMedicalExpenses(state.medicalExpenses || []);
-    setConfig(state.config);
-    setLogs(state.logs);
-    setEmailLogs(state.emailLogs || []);
-    setCurrentUser(state.currentUser);
-
-    // Load payroll state
-    setSalaryComponents(state.salaryComponents || []);
-    setTaxConfig(state.taxConfig || null);
-    setPayrollPeriods(state.payrollPeriods || []);
-    setSalaryStructures(state.salaryStructures || []);
-    setPayrollRecords(state.payrollRecords || []);
-    setPayslips(state.payslips || []);
-    setPayslipDistributionLogs(state.payslipDistributionLogs || []);
-    setPayrollApprovals(state.payrollApprovals || []);
-    setPayrollImportLogs(state.payrollImportLogs || []);
-    setPayrollSettings(state.payrollSettings || null);
-    setRoles(state.roles || []);
-    setRolePermissions((state.rolePermissions || []).map(p => enforceAdminSafeguard(normalizeRolePermissions(p))));
-    setHrRequests(state.hrRequests || []);
-    setNotifications(state.notifications || []);
-    setDriveAssociations(state.driveAssociations || []);
-
-    setLoading(false);
   }, []);
 
   const applyHydratedState = (hydrated: Partial<AppState>) => {
@@ -290,6 +373,12 @@ export default function App() {
     if (hydrated.holidays) setHolidays(hydrated.holidays);
     if (hydrated.attendance) setAttendance(hydrated.attendance);
     if (hydrated.leaves) setLeaves(hydrated.leaves);
+    if (hydrated.leaveEntitlements) setLeaveEntitlements(hydrated.leaveEntitlements);
+    if (hydrated.leaveBalances) setLeaveBalances(hydrated.leaveBalances);
+    if (hydrated.leaveCarryOvers) setLeaveCarryOvers(hydrated.leaveCarryOvers);
+    if (hydrated.leaveAdjustments) setLeaveAdjustments(hydrated.leaveAdjustments);
+    if (hydrated.leaveAuditLogs) setLeaveAuditLogs(hydrated.leaveAuditLogs);
+    if (hydrated.leaveImportLogs) setLeaveImportLogs(hydrated.leaveImportLogs);
     if (hydrated.familyMembers) setFamilyMembers(hydrated.familyMembers);
     if (hydrated.medicalExpenses) setMedicalExpenses(hydrated.medicalExpenses);
     if (hydrated.config) setConfig(hydrated.config);
@@ -299,6 +388,7 @@ export default function App() {
     if (hydrated.taxConfig) setTaxConfig(hydrated.taxConfig);
     if (hydrated.payrollPeriods) setPayrollPeriods(hydrated.payrollPeriods);
     if (hydrated.salaryStructures) setSalaryStructures(hydrated.salaryStructures);
+    if (hydrated.salaryAdjustments) setSalaryAdjustments(hydrated.salaryAdjustments);
     if (hydrated.payrollRecords) setPayrollRecords(hydrated.payrollRecords);
     if (hydrated.payslips) setPayslips(hydrated.payslips);
     if (hydrated.payslipDistributionLogs) setPayslipDistributionLogs(hydrated.payslipDistributionLogs);
@@ -312,6 +402,9 @@ export default function App() {
     if (hydrated.hrRequests) setHrRequests(hydrated.hrRequests);
     if (hydrated.notifications) setNotifications(hydrated.notifications);
     if (hydrated.driveAssociations) setDriveAssociations(hydrated.driveAssociations);
+    if (hydrated.trainingRecords) setTrainingRecords(hydrated.trainingRecords);
+    if (hydrated.performanceEvaluations) setPerformanceEvaluations(hydrated.performanceEvaluations);
+    if (hydrated.employeeBenefits) setEmployeeBenefits(hydrated.employeeBenefits);
     saveState(hydrated);
   };
 
@@ -347,6 +440,11 @@ export default function App() {
     });
   }, [currentUser?.role, showError, showWarning]);
 
+  // Sync active role with centralized Firebase diagnostic handler
+  useEffect(() => {
+    setActiveFirebaseUserRole(currentUser?.role);
+  }, [currentUser?.role]);
+
   // Enforce Firebase Auth state verification on startup and auth changes
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
@@ -364,39 +462,251 @@ export default function App() {
 
         if (!isAllowed || !fbUser.emailVerified) {
           // Immediately sign out unverified user or unauthorized email domain
+          sessionRestoredForUidRef.current = null;
+          setVerifiedAuthUid(null);
+          setAuthReady(true);
           await signOut(auth);
+          setActiveFirebaseUserRole(undefined);
           setCurrentUser(null);
           saveState({ currentUser: null });
           return;
         }
 
+        setVerifiedAuthUid(fbUser.uid);
+        setAuthReady(true);
         verifyFirebaseConnection().catch(() => {});
+
+        // Restore and reconcile session from Firestore on browser reload/refresh
+        if (!isAuthenticatingRef.current && sessionRestoredForUidRef.current !== fbUser.uid) {
+          sessionRestoredForUidRef.current = fbUser.uid;
+          try {
+            const [userSnap, inviteDoc] = await Promise.all([
+              getDoc(doc(db, "users", fbUser.uid)),
+              fetchOwnUserInvite(emailNorm),
+            ]);
+            const remoteDoc = userSnap.exists() ? (userSnap.data() as User) : null;
+            const localState = loadState();
+            const localUser =
+              localState.currentUser?.id === fbUser.uid
+                ? localState.currentUser
+                : localState.users.find((u) => u.email.toLowerCase() === emailNorm);
+            const effStatus = remoteDoc?.status || inviteDoc?.status || localUser?.status;
+
+            if (effStatus === "Inactive" || effStatus === "Suspended") {
+              sessionRestoredForUidRef.current = null;
+              await signOut(auth);
+              setVerifiedAuthUid(null);
+              setCurrentUser(null);
+              saveState({ currentUser: null });
+              setLoginError(`Your account is currently ${effStatus}. Please contact your System Administrator.`);
+              return;
+            }
+
+            const isBootstrapAdmin = isAuthorizedAdminException(emailNorm);
+            const hasInvitePromotion =
+              Boolean(inviteDoc) &&
+              (!remoteDoc ||
+                (remoteDoc.role === "Employee" && inviteDoc!.role !== "Employee") ||
+                (!remoteDoc.employeeId && Boolean(inviteDoc!.employeeId)));
+            let restoredRole: UserRole = isBootstrapAdmin
+              ? "Administrator"
+              : hasInvitePromotion && inviteDoc
+                ? inviteDoc.role
+                : remoteDoc?.role || inviteDoc?.role || localUser?.role || "Employee";
+
+            const candidateEmpId =
+              (hasInvitePromotion ? inviteDoc?.employeeId : undefined) ||
+              remoteDoc?.employeeId ||
+              inviteDoc?.employeeId ||
+              localUser?.employeeId;
+
+            const empQueryResult = await fetchCandidateEmployeesFromFirestore(
+              fbUser.uid,
+              fbUser.email || emailNorm,
+              candidateEmpId
+            );
+            const hasAuthoritativeRemote =
+              empQueryResult.queryCount > 0 &&
+              empQueryResult.permissionDeniedCount < empQueryResult.queryCount;
+            const candidatePool = hasAuthoritativeRemote
+              ? empQueryResult.candidates
+              : (localState.employees || []).filter((e) => e && e.employeeId && !e.isDeleted);
+
+            const linkResolution = resolveEmployeeLinkCandidates({
+              uid: fbUser.uid,
+              email: fbUser.email || emailNorm,
+              employees: candidatePool,
+              userDoc: remoteDoc,
+              inviteDoc,
+              targetRole: restoredRole,
+            });
+
+            const isConflictOrInactive =
+              linkResolution.status === "duplicate_employees" ||
+              linkResolution.status === "uid_conflict" ||
+              linkResolution.status === "uid_mismatch" ||
+              linkResolution.status === "inactive_employee";
+
+            if (isConflictOrInactive || (restoredRole === "Employee" && !linkResolution.ok)) {
+              sessionRestoredForUidRef.current = null;
+              await signOut(auth);
+              setVerifiedAuthUid(null);
+              setCurrentUser(null);
+              saveState({ currentUser: null });
+              setLoginError(linkResolution.errorMessage || NO_MATCHING_EMPLOYEE_MSG);
+              return;
+            }
+
+            if (
+              !isBootstrapAdmin &&
+              !hasInvitePromotion &&
+              (!remoteDoc?.role || remoteDoc.role === "Employee") &&
+              !inviteDoc?.role &&
+              linkResolution.ok &&
+              linkResolution.employee?.role
+            ) {
+              restoredRole = linkResolution.employee.role;
+            }
+
+            const linkedEmpId = linkResolution.ok
+              ? linkResolution.employee?.employeeId || candidateEmpId
+              : candidateEmpId;
+
+            if (linkResolution.ok && linkResolution.employee && linkResolution.needsUidBinding) {
+              const bindRes = await bindOwnUidToEmployeeDoc(
+                linkResolution.employee,
+                fbUser.uid,
+                fbUser.email || emailNorm,
+                restoredRole
+              );
+              if (!bindRes.ok) {
+                sessionRestoredForUidRef.current = null;
+                await signOut(auth);
+                setVerifiedAuthUid(null);
+                setCurrentUser(null);
+                saveState({ currentUser: null });
+                setLoginError(
+                  bindRes.error ||
+                    "Automatic employee account linking could not be completed. Please contact HR Administration."
+                );
+                return;
+              }
+            }
+
+            if (remoteDoc && linkedEmpId && !remoteDoc.employeeId && restoredRole !== "Administrator") {
+              try {
+                await updateDoc(doc(db, "users", fbUser.uid), {
+                  employeeId: linkedEmpId,
+                  ownerUid: fbUser.uid,
+                  emailVerified: true,
+                  status: "Active",
+                });
+              } catch {
+                // Handled gracefully if rules disallow non-matching updates
+              }
+            }
+
+            const restoredUser: User = {
+              ...(localUser || {}),
+              ...(remoteDoc || {}),
+              id: fbUser.uid,
+              fullName:
+                remoteDoc?.fullName ||
+                inviteDoc?.fullName ||
+                localUser?.fullName ||
+                linkResolution.employee?.fullName ||
+                fbUser.displayName ||
+                emailNorm.split("@")[0],
+              email: emailNorm,
+              password: "",
+              role: restoredRole,
+              employeeId: linkedEmpId,
+              emailVerified: true,
+              status: "Active",
+              createdDate: remoteDoc?.createdDate || localUser?.createdDate || new Date().toISOString().split("T")[0],
+            };
+
+            setActiveFirebaseUserRole(restoredRole);
+            setFirebaseNotice(null);
+            setCurrentUser(restoredUser);
+            saveState({ currentUser: restoredUser });
+
+            setCloudHydrating(true);
+            try {
+              const hydrated = await hydrateWorkspaceFromFirestore(restoredUser);
+              if (restoredRole === "Employee") {
+                const cur = loadState();
+                const mergedLocal: AppState = {
+                  ...cur,
+                  ...hydrated,
+                  users: [restoredUser],
+                  currentUser: restoredUser,
+                  logs: [],
+                  emailLogs: [],
+                  payslipDistributionLogs: [],
+                  payrollApprovals: [],
+                  payrollImportLogs: [],
+                };
+                applyHydratedState(scopeAppStateForEmployee(mergedLocal, linkedEmpId, restoredUser));
+              } else {
+                applyHydratedState(hydrated);
+              }
+            } finally {
+              setCloudHydrating(false);
+            }
+          } catch (restoreErr) {
+            handleFirestoreError(restoreErr, OperationType.GET, `users/${fbUser.uid}`);
+          }
+        }
+      } else {
+        sessionRestoredForUidRef.current = null;
+        setVerifiedAuthUid(null);
+        setAuthReady(true);
+        setActiveFirebaseUserRole(undefined);
+        setCurrentUser((prev) => {
+          if (prev) {
+            saveState({ currentUser: null });
+          }
+          return null;
+        });
       }
+    }, (authErr) => {
+      console.warn("Firebase Auth listener notice:", authErr);
+      setAuthReady(true);
+      setVerifiedAuthUid(null);
+      setLoginError(getFirebaseErrorMessage(authErr, "Unable to initialize authentication service. You may retry signing in."));
     });
     return () => unsubscribe();
   }, []);
 
-  // Initialize roles and permissions if empty
+  // Ensure all default system roles (including Accountant) and permissions exist and sync when Administrator is verified & active
   useEffect(() => {
-    if (!loading && roles.length === 0) {
-      const initialRoles = DEFAULT_ROLES;
-      const initialPerms = initialRoles.map(r => getDefaultRolePermissions(r.id));
-      
-      setRoles(initialRoles);
-      setRolePermissions(initialPerms);
-      saveState({ roles: initialRoles, rolePermissions: initialPerms });
+    if (loading) return;
+    const missingRoles = DEFAULT_ROLES.filter(dr => !roles.some(r => r.id === dr.id));
+    const missingPerms = DEFAULT_ROLES
+      .filter(dr => !rolePermissions.some(p => p.roleId === dr.id))
+      .map(dr => getDefaultRolePermissions(dr.id));
 
-      // Sync default roles/permissions only if Administrator session is active
-      if (auth.currentUser && currentUser?.role === "Administrator") {
-        initialRoles.forEach(r => syncRecordToFirestore("roles", r.id, r));
-        initialPerms.forEach(p => syncRecordToFirestore("role_permissions", p.id, p));
+    if (missingRoles.length > 0 || missingPerms.length > 0) {
+      const nextRoles = missingRoles.length > 0 ? [...roles, ...missingRoles] : roles;
+      const nextPerms = missingPerms.length > 0 ? [...rolePermissions, ...missingPerms] : rolePermissions;
+      if (missingRoles.length > 0) setRoles(nextRoles);
+      if (missingPerms.length > 0) setRolePermissions(nextPerms);
+      saveState({
+        ...(missingRoles.length > 0 ? { roles: nextRoles } : {}),
+        ...(missingPerms.length > 0 ? { rolePermissions: nextPerms } : {}),
+      });
+
+      if (authReady && verifiedAuthUid && auth.currentUser?.emailVerified && currentUser?.role === "Administrator") {
+        missingRoles.forEach(r => syncRecordToFirestore("roles", r.id, r));
+        missingPerms.forEach(p => syncRecordToFirestore("role_permissions", p.id, p));
       }
     }
-  }, [loading, roles.length, currentUser?.role]);
+  }, [loading, authReady, verifiedAuthUid, roles, rolePermissions, currentUser?.role]);
 
-  // Dynamic RBAC & ESS Real-Time Firestore Listeners
+  // Listener Group A: Real-time RBAC definitions & current user profile/overrides (updates immediately without re-login)
   useEffect(() => {
-    if (loading || !currentUser || !auth.currentUser?.emailVerified) return;
+    if (loading || !authReady || !verifiedAuthUid || !currentUser || !auth.currentUser?.emailVerified) return;
 
     const unsubRoles = onSnapshot(
       collection(db, "roles"),
@@ -415,7 +725,7 @@ export default function App() {
         setRoles(merged);
         saveState({ roles: merged });
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, "roles")
+      (err) => handleFirestoreError(err, OperationType.LIST, "roles", currentUser.role)
     );
 
     const unsubPerms = onSnapshot(
@@ -427,6 +737,7 @@ export default function App() {
         );
         setRolePermissions(prev => {
           const map = new Map<string, RolePermissions>();
+          DEFAULT_ROLES.forEach(dr => map.set(dr.id, enforceAdminSafeguard(getDefaultRolePermissions(dr.id))));
           prev.forEach(p => map.set(p.roleId, normalizeRolePermissions(p)));
           remotePerms.forEach(rp => {
             if (rp && rp.roleId) map.set(rp.roleId, rp);
@@ -436,117 +747,713 @@ export default function App() {
           return merged;
         });
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, "role_permissions")
+      (err) => handleFirestoreError(err, OperationType.LIST, "role_permissions", currentUser.role)
     );
 
-    const cleanUserId = currentUser.id.replace(/[^a-zA-Z0-9_\-]/g, "_");
+    const cleanUserId = verifiedAuthUid.replace(/[^a-zA-Z0-9_\-]/g, "_");
     const unsubUser = onSnapshot(
       doc(db, "users", cleanUserId),
       (snap) => {
         if (!snap.exists()) return;
         const remoteUser = snap.data() as User;
-        if (
-          remoteUser.role !== currentUser.role ||
-          remoteUser.status !== currentUser.status ||
-          remoteUser.employeeId !== currentUser.employeeId ||
-          JSON.stringify(remoteUser.permissionOverrides || {}) !== JSON.stringify(currentUser.permissionOverrides || {})
-        ) {
-          const updated = { ...currentUser, ...remoteUser };
-          setCurrentUser(updated);
-          saveState({ currentUser: updated });
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.GET, `users/${cleanUserId}`)
-    );
-
-    const isEmployee = currentUser.role === "Employee";
-    const empId = currentUser.employeeId;
-
-    // Scoped HR Requests listener
-    const hrReqQuery = isEmployee
-      ? query(collection(db, "hr_requests"), where("employeeId", "==", empId || "__NONE__"))
-      : collection(db, "hr_requests");
-    const unsubHRRequests = onSnapshot(
-      hrReqQuery,
-      (snapshot) => {
-        const items = snapshot.docs.map(d => d.data() as HRRequest);
-        setHrRequests(items);
-        saveState({ hrRequests: items });
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, "hr_requests")
-    );
-
-    // Scoped Notifications listener (announcements + personal)
-    const unsubAnnouncements = onSnapshot(
-      query(collection(db, "notifications"), where("category", "==", "announcement")),
-      (snapshot) => {
-        const anns = snapshot.docs.map(d => d.data() as EmployeeNotification);
-        setNotifications(prev => {
-          const map = new Map<string, EmployeeNotification>();
-          prev.filter(n => n.category !== "announcement").forEach(n => map.set(n.id, n));
-          anns.forEach(a => map.set(a.id, a));
-          const merged = Array.from(map.values()).sort((a, b) => (b.createdDate || "").localeCompare(a.createdDate || ""));
-          saveState({ notifications: merged });
-          return merged;
+        setCurrentUser(prev => {
+          if (!prev) return prev;
+          if (
+            remoteUser.role !== prev.role ||
+            remoteUser.status !== prev.status ||
+            remoteUser.employeeId !== prev.employeeId ||
+            JSON.stringify(remoteUser.permissionOverrides || {}) !== JSON.stringify(prev.permissionOverrides || {})
+          ) {
+            const updated = { ...prev, ...remoteUser, id: verifiedAuthUid };
+            saveState({ currentUser: updated });
+            return updated;
+          }
+          return prev;
         });
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, "notifications")
-    );
-
-    const personalNotifQuery =
-      currentUser.role === "Administrator" || currentUser.role === "HR Officer" || currentUser.role === "Auditor"
-        ? collection(db, "notifications")
-        : query(collection(db, "notifications"), where("recipientEmployeeId", "==", empId || "__NONE__"));
-    const unsubPersonalNotifs = onSnapshot(
-      personalNotifQuery,
-      (snapshot) => {
-        const items = snapshot.docs.map(d => d.data() as EmployeeNotification);
-        setNotifications(prev => {
-          const map = new Map<string, EmployeeNotification>();
-          prev.filter(n => n.category === "announcement").forEach(n => map.set(n.id, n));
-          items.forEach(n => map.set(n.id, n));
-          const merged = Array.from(map.values()).sort((a, b) => (b.createdDate || "").localeCompare(a.createdDate || ""));
-          saveState({ notifications: merged });
-          return merged;
-        });
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, "notifications")
-    );
-
-    // Scoped Drive Associations listener
-    const driveAssocQuery = isEmployee
-      ? query(
-          collection(db, "drive_associations"),
-          where("targetType", "==", "Employee"),
-          where("targetId", "==", empId || "__NONE__")
-        )
-      : collection(db, "drive_associations");
-    const unsubDriveAssocs = onSnapshot(
-      driveAssocQuery,
-      (snapshot) => {
-        let items = snapshot.docs.map(d => d.data() as DriveAssociation);
-        if (isEmployee) {
-          items = items.filter(d => d.targetType === "Employee" && empId && d.targetId === empId);
-        }
-        setDriveAssociations(items);
-        saveState({ driveAssociations: items });
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, "drive_associations")
+      (err) => handleFirestoreError(err, OperationType.GET, `users/${cleanUserId}`, currentUser.role)
     );
 
     return () => {
       unsubRoles();
       unsubPerms();
       unsubUser();
-      unsubHRRequests();
-      unsubAnnouncements();
-      unsubPersonalNotifs();
-      unsubDriveAssocs();
     };
-  }, [loading, currentUser?.id, currentUser?.role, currentUser?.employeeId]);
+  }, [loading, authReady, verifiedAuthUid, currentUser?.id, currentUser?.role]);
 
   const currentRoleObj = roles.find(r => r.id === currentUser?.role || r.name === currentUser?.role);
   const currentRolePermissions = resolveUserPermissions(currentUser, roles, rolePermissions);
+
+  // Stable key representing effective collection-level subscriptions for the active user
+  const permSubKey = useMemo(() => {
+    if (!currentUser || !currentRolePermissions) return "none";
+    const mp = currentRolePermissions.modulePermissions;
+    const f = (m: string, a: "view" | "create" = "view", s?: string) =>
+      hasPermission(currentRolePermissions, m, a, s) ? "1" : "0";
+    return [
+      currentUser.role,
+      currentUser.employeeId || "",
+      f("employees"), mp.employees?.dataScope || "all",
+      f("attendance"), f("reports", "view", "attendance"),
+      f("leaves"), f("reports", "view", "leaves"),
+      f("medical"),
+      f("requests"),
+      f("documents"),
+      f("notifications", "view"), f("notifications", "create"),
+      f("payroll"), mp.payroll?.dataScope || "all",
+      f("payroll", "view", "salary_adjustments"),
+      f("payroll", "view", "salary_setup"),
+      f("payroll", "view", "approval"),
+      f("payroll", "view", "payslips"),
+      f("payroll", "view", "csv_import"),
+      f("payroll", "view", "history"),
+      f("reports"), f("reports", "view", "audit"),
+      f("help"),
+    ].join("|");
+  }, [currentUser?.role, currentUser?.employeeId, currentRolePermissions]);
+
+  // Listener Group B: Permission-driven real-time operational listeners (dynamically adjusts when Admin updates role permissions)
+  useEffect(() => {
+    if (loading || !authReady || !verifiedAuthUid || !currentUser || !auth.currentUser?.emailVerified) return;
+
+    const isEmployee = currentUser.role === "Employee";
+    const empId = currentUser.employeeId;
+    const unsubs: (() => void)[] = [];
+
+    const canViewNotifs = hasPermission(currentRolePermissions, "notifications", "view");
+    if (!isEmployee || canViewNotifs) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, "notifications"), where("category", "==", "announcement")),
+          (snapshot) => {
+            const anns = snapshot.docs.map(d => d.data() as EmployeeNotification);
+            setNotifications(prev => {
+              const map = new Map<string, EmployeeNotification>();
+              prev.filter(n => n.category !== "announcement").forEach(n => map.set(n.id, n));
+              anns.forEach(a => map.set(a.id, a));
+              const merged = Array.from(map.values()).sort((a, b) => (b.createdDate || "").localeCompare(a.createdDate || ""));
+              saveState({ notifications: merged });
+              return merged;
+            });
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, "notifications", currentUser.role)
+        )
+      );
+    }
+
+    const canAllNotifs =
+      !isEmployee &&
+      (currentUser.role === "Administrator" ||
+        currentUser.role === "HR Officer" ||
+        currentUser.role === "HR Manager" ||
+        currentUser.role === "Auditor" ||
+        hasPermission(currentRolePermissions, "notifications", "create"));
+
+    if (canAllNotifs || (canViewNotifs && empId)) {
+      const personalNotifQuery = canAllNotifs
+        ? collection(db, "notifications")
+        : query(collection(db, "notifications"), where("recipientEmployeeId", "==", empId || "__NONE__"));
+      unsubs.push(
+        onSnapshot(
+          personalNotifQuery,
+          (snapshot) => {
+            const items = snapshot.docs.map(d => d.data() as EmployeeNotification);
+            setNotifications(prev => {
+              const map = new Map<string, EmployeeNotification>();
+              prev.filter(n => n.category === "announcement").forEach(n => map.set(n.id, n));
+              items.forEach(n => map.set(n.id, n));
+              const merged = Array.from(map.values()).sort((a, b) => (b.createdDate || "").localeCompare(a.createdDate || ""));
+              saveState({ notifications: merged });
+              return merged;
+            });
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, "notifications", currentUser.role)
+        )
+      );
+    }
+
+    if (isEmployee) {
+      if (empId) {
+        if (hasPermission(currentRolePermissions, "employees", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, "employees"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as Employee)
+                  .filter(e => !(e as any).isDeleted);
+                setEmployees(items);
+                saveState({ employees: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "employees", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "attendance", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, "attendance"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as AttendanceRecord)
+                  .filter(a => !(a as any).isDeleted);
+                setAttendance(items);
+                saveState({ attendance: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "attendance", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "leaves", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, "leaves"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as LeaveRecord)
+                  .filter(l => !(l as any).isDeleted);
+                setLeaves(items);
+                saveState({ leaves: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leaves", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "leave_entitlements"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as LeaveEntitlement);
+                setLeaveEntitlements(items);
+                saveState({ leaveEntitlements: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leave_entitlements", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "leave_balances"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as EmployeeLeaveBalance);
+                setLeaveBalances(items);
+                saveState({ leaveBalances: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leave_balances", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "leave_carry_overs"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as LeaveCarryOverRecord);
+                setLeaveCarryOvers(items);
+                saveState({ leaveCarryOvers: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leave_carry_overs", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "leave_adjustments"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as LeaveBalanceAdjustment);
+                setLeaveAdjustments(items);
+                saveState({ leaveAdjustments: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leave_adjustments", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "medical", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, "family_members"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as FamilyMember);
+                setFamilyMembers(items);
+                saveState({ familyMembers: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "family_members", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "medical_expenses"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as MedicalExpense);
+                setMedicalExpenses(items);
+                saveState({ medicalExpenses: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "medical_expenses", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "requests", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(collection(db, "hr_requests"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as HRRequest);
+                setHrRequests(items);
+                saveState({ hrRequests: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "hr_requests", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "documents", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(
+                collection(db, "drive_associations"),
+                where("targetType", "==", "Employee"),
+                where("targetId", "==", empId)
+              ),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as DriveAssociation)
+                  .filter(d => d.targetType === "Employee" && d.targetId === empId);
+                setDriveAssociations(items);
+                saveState({ driveAssociations: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "drive_associations", currentUser.role)
+            )
+          );
+        }
+        if (hasPermission(currentRolePermissions, "payroll", "view")) {
+          unsubs.push(
+            onSnapshot(
+              query(
+                collection(db, "salary_adjustments"),
+                where("employeeId", "==", empId),
+                where("status", "==", "Approved")
+              ),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as SalaryAdjustmentRequest)
+                  .sort((a, b) => (b.requestedDate || "").localeCompare(a.requestedDate || ""));
+                setSalaryAdjustments(items);
+                saveState({ salaryAdjustments: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "salary_adjustments", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "employee_salary_structures"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as EmployeeSalaryStructure);
+                setSalaryStructures(items);
+                saveState({ salaryStructures: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "employee_salary_structures", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "payslips"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs.map(d => d.data() as Payslip);
+                setPayslips(items);
+                saveState({ payslips: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "payslips", currentUser.role)
+            ),
+            onSnapshot(
+              query(collection(db, "payroll_records"), where("employeeId", "==", empId)),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as PayrollRecord)
+                  .filter(r => !(r as any).isDeleted);
+                setPayrollRecords(items);
+                saveState({ payrollRecords: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "payroll_records", currentUser.role)
+            )
+          );
+        }
+      }
+    } else {
+      const canEmployees =
+        hasPermission(currentRolePermissions, "employees", "view") ||
+        hasPermission(currentRolePermissions, "payroll", "view") ||
+        hasPermission(currentRolePermissions, "reports", "view");
+      const canAttendance =
+        hasPermission(currentRolePermissions, "attendance", "view") ||
+        hasPermission(currentRolePermissions, "reports", "view", "attendance");
+      const canLeaves =
+        hasPermission(currentRolePermissions, "leaves", "view") ||
+        hasPermission(currentRolePermissions, "reports", "view", "leaves");
+      const canMedical = hasPermission(currentRolePermissions, "medical", "view");
+      const canRequests = hasPermission(currentRolePermissions, "requests", "view");
+      const canDocuments = hasPermission(currentRolePermissions, "documents", "view");
+      const canPayrollAny = hasPermission(currentRolePermissions, "payroll", "view");
+      const canPayrollApprovals =
+        hasPermission(currentRolePermissions, "payroll", "view", "approval") ||
+        hasPermission(currentRolePermissions, "payroll", "view", "history");
+      const canPayrollDistLogs = hasPermission(currentRolePermissions, "payroll", "view", "payslips");
+      const canPayrollImportLogs =
+        hasPermission(currentRolePermissions, "payroll", "view", "csv_import") ||
+        hasPermission(currentRolePermissions, "payroll", "view", "history");
+      const canSalaryAdjustments =
+        hasPermission(currentRolePermissions, "payroll", "view", "salary_adjustments") ||
+        hasPermission(currentRolePermissions, "payroll", "view", "salary_setup");
+      const canAuditLogs = hasPermission(currentRolePermissions, "reports", "view", "audit");
+      const canUsers =
+        currentUser.role === "Administrator" ||
+        currentUser.role === "HR Officer" ||
+        currentUser.role === "HR Manager" ||
+        currentUser.role === "Auditor" ||
+        hasPermission(currentRolePermissions, "settings", "view", "users");
+
+      if (canEmployees) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "employees"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as Employee)
+                .filter(e => !(e as any).isDeleted)
+                .map(e => ({ ...e, emailLower: e.emailLower || normalizeEmail(e.email) }));
+              setEmployees(items);
+              saveState({ employees: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "employees", currentUser.role)
+          )
+        );
+      }
+      if (canUsers) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "users"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as User);
+              setUsers(items);
+              saveState({ users: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "users", currentUser.role)
+          )
+        );
+      }
+      if (canAttendance) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "attendance"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as AttendanceRecord)
+                .filter(a => !(a as any).isDeleted);
+              setAttendance(items);
+              saveState({ attendance: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "attendance", currentUser.role)
+          )
+        );
+      }
+      if (canLeaves) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "leaves"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as LeaveRecord)
+                .filter(l => !(l as any).isDeleted);
+              setLeaves(items);
+              saveState({ leaves: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leaves", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "leave_entitlements"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as LeaveEntitlement);
+              setLeaveEntitlements(items);
+              saveState({ leaveEntitlements: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leave_entitlements", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "leave_balances"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as EmployeeLeaveBalance);
+              setLeaveBalances(items);
+              saveState({ leaveBalances: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leave_balances", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "leave_carry_overs"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as LeaveCarryOverRecord);
+              setLeaveCarryOvers(items);
+              saveState({ leaveCarryOvers: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leave_carry_overs", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "leave_adjustments"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as LeaveBalanceAdjustment);
+              setLeaveAdjustments(items);
+              saveState({ leaveAdjustments: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leave_adjustments", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "leave_audit_logs"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as ActivityLog)
+                .sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+              setLeaveAuditLogs(items);
+              saveState({ leaveAuditLogs: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "leave_audit_logs", currentUser.role)
+          )
+        );
+        const canLeaveImportSnap =
+          currentUser.role === "Administrator" ||
+          currentUser.role === "HR Officer" ||
+          currentUser.role === "HR Manager" ||
+          currentUser.role === "Auditor" ||
+          hasPermission(currentRolePermissions, "leaves", "view", "import") ||
+          hasPermission(currentRolePermissions, "leaves", "view", "reports");
+        if (canLeaveImportSnap) {
+          unsubs.push(
+            onSnapshot(
+              collection(db, "leave_import_logs"),
+              (snapshot) => {
+                const items = snapshot.docs
+                  .map(d => d.data() as LeaveImportLog)
+                  .sort((a, b) => (b.importedDate || "").localeCompare(a.importedDate || ""));
+                setLeaveImportLogs(items);
+                saveState({ leaveImportLogs: items });
+              },
+              (err) => handleFirestoreError(err, OperationType.LIST, "leave_import_logs", currentUser.role)
+            )
+          );
+        }
+      }
+      if (canMedical) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "family_members"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as FamilyMember);
+              setFamilyMembers(items);
+              saveState({ familyMembers: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "family_members", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "medical_expenses"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as MedicalExpense);
+              setMedicalExpenses(items);
+              saveState({ medicalExpenses: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "medical_expenses", currentUser.role)
+          )
+        );
+      }
+      if (canRequests) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "hr_requests"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as HRRequest);
+              setHrRequests(items);
+              saveState({ hrRequests: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "hr_requests", currentUser.role)
+          )
+        );
+      }
+      if (canDocuments) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "drive_associations"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as DriveAssociation);
+              setDriveAssociations(items);
+              saveState({ driveAssociations: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "drive_associations", currentUser.role)
+          )
+        );
+      }
+      if (canSalaryAdjustments) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "salary_adjustments"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as SalaryAdjustmentRequest)
+                .sort((a, b) => (b.requestedDate || "").localeCompare(a.requestedDate || ""));
+              setSalaryAdjustments(items);
+              saveState({ salaryAdjustments: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "salary_adjustments", currentUser.role)
+          )
+        );
+      }
+      if (canPayrollAny) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "employee_salary_structures"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as EmployeeSalaryStructure);
+              setSalaryStructures(items);
+              saveState({ salaryStructures: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "employee_salary_structures", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "payslips"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as Payslip);
+              setPayslips(items);
+              saveState({ payslips: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "payslips", currentUser.role)
+          ),
+          onSnapshot(
+            collection(db, "payroll_records"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as PayrollRecord)
+                .filter(r => !(r as any).isDeleted);
+              setPayrollRecords(items);
+              saveState({ payrollRecords: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "payroll_records", currentUser.role)
+          )
+        );
+      }
+      if (canPayrollApprovals) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "payroll_approvals"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as PayrollApproval);
+              setPayrollApprovals(items);
+              saveState({ payrollApprovals: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "payroll_approvals", currentUser.role)
+          )
+        );
+      }
+      if (canPayrollDistLogs) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "payslip_distribution_logs"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as PayslipDistributionLog);
+              setPayslipDistributionLogs(items);
+              saveState({ payslipDistributionLogs: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "payslip_distribution_logs", currentUser.role)
+          )
+        );
+      }
+      if (canPayrollImportLogs) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "payroll_import_logs"),
+            (snapshot) => {
+              const items = snapshot.docs.map(d => d.data() as PayrollImportLog);
+              setPayrollImportLogs(items);
+              saveState({ payrollImportLogs: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "payroll_import_logs", currentUser.role)
+          )
+        );
+      }
+      if (canAuditLogs) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "logs"),
+            (snapshot) => {
+              const items = snapshot.docs
+                .map(d => d.data() as ActivityLog)
+                .sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+              setLogs(items);
+              saveState({ logs: items });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "logs", currentUser.role)
+          )
+        );
+      }
+    }
+
+    return () => {
+      unsubs.forEach(u => u());
+    };
+  }, [loading, authReady, verifiedAuthUid, currentUser?.id, permSubKey]);
+
+  const lastUnauthorizedLogRef = useRef<string>("");
+
+  // Throttled audit log when a signed-in non-Employee user attempts an unauthorized route or scoped record
+  useEffect(() => {
+    if (loading || !currentUser || currentUser.role === "Employee" || !config) return;
+    const routeAllowed = checkCanAccessTab(activeTab, currentRolePermissions, currentUser.role, currentRoleObj?.status);
+    const resolvedTab = routeAllowed
+      ? resolveCanonicalTab(activeTab, currentRolePermissions, currentUser.role, currentRoleObj?.status)
+      : activeTab;
+    const parsed = parseTabPermission(resolvedTab);
+    const recCheck =
+      requestedEmployeeId && parsed.moduleId
+        ? assertEmployeeRecordAccess(
+            currentUser,
+            currentRolePermissions,
+            parsed.moduleId,
+            requestedEmployeeId,
+            employees,
+            departments
+          )
+        : { allowed: true };
+
+    if (!routeAllowed || !recCheck.allowed) {
+      const reason = !recCheck.allowed ? "record" : "route";
+      const logKey = `${currentUser.id}:${resolvedTab}:${requestedEmployeeId || ""}:${reason}`;
+      if (lastUnauthorizedLogRef.current !== logKey) {
+        lastUnauthorizedLogRef.current = logKey;
+        const currentState: AppState = {
+          users,
+          departments,
+          employees,
+          holidays,
+          attendance,
+          leaves,
+          leaveEntitlements,
+          leaveBalances,
+          leaveCarryOvers,
+          leaveAdjustments,
+          leaveAuditLogs,
+          familyMembers,
+          medicalExpenses,
+          config,
+          logs,
+          currentUser,
+          emailLogs,
+          salaryComponents,
+          taxConfig: taxConfig || undefined,
+          payrollPeriods,
+          salaryStructures,
+          salaryAdjustments,
+          payrollRecords,
+          payslips,
+          payslipDistributionLogs,
+          payrollApprovals,
+          payrollImportLogs,
+          payrollSettings: payrollSettings || undefined,
+          roles,
+          rolePermissions,
+          hrRequests,
+          notifications,
+          driveAssociations,
+          trainingRecords,
+          performanceEvaluations,
+          employeeBenefits,
+        };
+        const updatedLogs = logActivity(
+          currentState,
+          "Security",
+          "Unauthorized Access Attempt",
+          requestedEmployeeId || resolvedTab,
+          `Blocked ${currentUser.role} (${currentUser.email}) from accessing ${!recCheck.allowed ? `employee record ${requestedEmployeeId}` : `route ${resolvedTab}`}`
+        );
+        setLogs(updatedLogs);
+      }
+    } else {
+      lastUnauthorizedLogRef.current = "";
+    }
+  }, [loading, currentUser?.id, currentUser?.role, currentRoleObj?.status, currentRolePermissions, activeTab, requestedEmployeeId, config]);
 
   // Canonicalize bare or alias module routes to their first permitted submenu so sidebar & main workspace stay 1:1 synced
   useEffect(() => {
@@ -571,30 +1478,182 @@ export default function App() {
     }
   }, [loading, currentUser?.id, currentUser?.role, currentRoleObj?.status, currentRolePermissions, activeTab]);
 
+  useEffect(() => {
+    if (loading || cloudHydrating || !currentUser || !config) return;
+    const isStaff =
+      currentUser.role === "Administrator" ||
+      currentUser.role === "HR Officer" ||
+      currentUser.role === "HR Manager" ||
+      hasPermission(currentRolePermissions, "payroll", "approve", "salary_adjustments");
+    if (!isStaff) return;
+    const today = todayIsoDate();
+    const duePending = salaryAdjustments.filter(
+      adj =>
+        adj.status === "Approved" &&
+        adj.applicationStatus === "Scheduled" &&
+        adj.effectiveDate <= today
+    );
+    if (duePending.length === 0) return;
+    const runKey = `${currentUser.id}_${today}_${duePending.map(d => d.id).sort().join(",")}`;
+    if (autoScheduledAdjRanRef.current === runKey) return;
+    autoScheduledAdjRanRef.current = runKey;
+    handleRunScheduledSalaryAdjustments().catch(() => {});
+  }, [loading, cloudHydrating, currentUser?.id, currentUser?.role, currentRolePermissions, salaryAdjustments, config]);
+
+  const legacyEmailBackfillKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (loading || cloudHydrating || !authReady || !currentUser || !auth.currentUser?.emailVerified) return;
+    const canBackfill =
+      currentUser.role === "Administrator" ||
+      currentUser.role === "HR Officer" ||
+      currentUser.role === "HR Manager";
+    if (!canBackfill) return;
+    const pendingBackfill = employees.filter(
+      e =>
+        !e.isDeleted &&
+        e.email &&
+        normalizeEmail(e.email) &&
+        (!e.emailLower || e.emailLower !== normalizeEmail(e.email))
+    );
+    if (pendingBackfill.length === 0) return;
+    const key = `${currentUser.id}_${pendingBackfill.map(e => e.employeeId).sort().join(",")}`;
+    if (legacyEmailBackfillKeyRef.current === key) return;
+    legacyEmailBackfillKeyRef.current = key;
+    const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+    const records = pendingBackfill.map(e => {
+      const norm = normalizeEmail(e.email);
+      return {
+        id: e.employeeId,
+        data: {
+          ...e,
+          emailLower: norm,
+          updatedDate: nowStamp,
+          updatedBy: currentUser.email,
+        },
+      };
+    });
+    syncBatchRecordsToFirestore("employees", records).catch(() => {});
+  }, [loading, cloudHydrating, authReady, currentUser?.id, currentUser?.role, employees]);
+
   if (loading || !config) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center text-xs font-semibold text-slate-600 gap-3 p-6">
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center text-xs font-semibold text-slate-600 gap-4 p-6">
+        <ThemeStyles branding={config?.branding || DEFAULT_COMPANY_CONFIG.branding} />
         <img
           src={getOfficialLogoUrl()}
           alt="Ethiopian Reinsurance S.C. Logo"
           className="h-20 w-auto object-contain rounded-lg shadow-xs"
         />
-        <div className="flex items-center gap-2">
-          <div className="h-5 w-5 border-2 border-primary-custom border-t-transparent rounded-full animate-spin"></div>
-          <span>Initializing Ethio-Re HRMS Database...</span>
-        </div>
+        {initError ? (
+          <div className="max-w-md w-full bg-rose-50 border border-rose-200 rounded-xl p-4 text-center space-y-2 text-rose-800">
+            <p className="font-bold">Unable to initialize workspace</p>
+            <p className="text-[11px]">{initError}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3.5 py-1.5 bg-[#002B5B] text-white rounded-lg font-bold text-xs cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <div className="h-5 w-5 border-2 border-[#002B5B] border-t-transparent rounded-full animate-spin"></div>
+            <span>Initializing Ethio-Re HRMS Database...</span>
+          </div>
+        )}
       </div>
     );
   }
 
   // State update handlers (persists in LocalStorage via saveState helper and syncs to Firestore)
   const handleUpdateUsers = (newUsers: User[], userToSync?: User) => {
+    const prevUser = userToSync ? users.find(u => u.id === userToSync.id) : undefined;
     setUsers(newUsers);
     saveState({ users: newUsers });
     if (userToSync) {
-      syncRecordToFirestore("users", userToSync.id, userToSync);
+      const sanitizedUser = { ...userToSync, password: "" };
+      syncRecordToFirestore("users", sanitizedUser.id, sanitizedUser);
+      if (currentUser?.role === "Administrator") {
+        syncUserInviteToFirestore(sanitizedUser, currentUser.email);
+        // Also update any linked UID document in memory/Firestore sharing the same email
+        const matchingUidUsers = newUsers.filter(
+          u => u.id !== userToSync.id && u.email.trim().toLowerCase() === userToSync.email.trim().toLowerCase()
+        );
+        matchingUidUsers.forEach(mu => {
+          syncRecordToFirestore("users", mu.id, {
+            ...mu,
+            fullName: sanitizedUser.fullName,
+            role: sanitizedUser.role,
+            status: sanitizedUser.status,
+            employeeId: sanitizedUser.employeeId,
+            emailVerified: sanitizedUser.emailVerified,
+            password: "",
+          });
+        });
+
+        // Keep Employee record uid/role synchronized if this user is a real Firebase Auth UID
+        if (!sanitizedUser.id.startsWith("U_")) {
+          const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+          const nextEmps = [...employees];
+          let empChanged = false;
+          if (prevUser?.employeeId && prevUser.employeeId !== sanitizedUser.employeeId) {
+            const oldIdx = nextEmps.findIndex(e => e.employeeId === prevUser.employeeId && e.uid === sanitizedUser.id);
+            if (oldIdx !== -1) {
+              const cleared: Employee = {
+                ...nextEmps[oldIdx],
+                uid: null,
+                accountStatus: undefined,
+                role: undefined,
+                accountLinkedAt: undefined,
+                accountLinkedBy: undefined,
+                updatedDate: nowStamp,
+                updatedBy: currentUser.email,
+              };
+              nextEmps[oldIdx] = cleared;
+              empChanged = true;
+              syncRecordToFirestore("employees", cleared.employeeId, cleared);
+            }
+          }
+          if (sanitizedUser.employeeId) {
+            const targetIdx = nextEmps.findIndex(e => e.employeeId === sanitizedUser.employeeId && !e.isDeleted);
+            if (targetIdx !== -1) {
+              const targetEmp = nextEmps[targetIdx];
+              const uidFreeOrSame = !targetEmp.uid || targetEmp.uid === sanitizedUser.id;
+              const emailMatch = normalizeEmail(targetEmp.email) === normalizeEmail(sanitizedUser.email);
+              const uidNotOnOther = !nextEmps.some(
+                e => !e.isDeleted && e.employeeId !== targetEmp.employeeId && e.uid === sanitizedUser.id
+              );
+              if (targetEmp.status === "Active" && uidFreeOrSame && emailMatch && uidNotOnOther) {
+                const updatedEmp: Employee = {
+                  ...targetEmp,
+                  emailLower: normalizeEmail(targetEmp.email),
+                  uid: sanitizedUser.id,
+                  accountStatus: sanitizedUser.status,
+                  role: targetEmp.role || sanitizedUser.role,
+                  accountLinkedAt: targetEmp.accountLinkedAt || nowStamp,
+                  accountLinkedBy: targetEmp.accountLinkedBy || currentUser.email,
+                  updatedDate: nowStamp,
+                  updatedBy: currentUser.email,
+                };
+                nextEmps[targetIdx] = updatedEmp;
+                empChanged = true;
+                syncRecordToFirestore("employees", updatedEmp.employeeId, updatedEmp);
+              }
+            }
+          }
+          if (empChanged) {
+            setEmployees(nextEmps);
+            saveState({ employees: nextEmps });
+          }
+        }
+      }
     } else if (currentUser?.role === "Administrator") {
-      newUsers.forEach(u => syncRecordToFirestore("users", u.id, u));
+      newUsers.forEach(u => {
+        const sanitizedUser = { ...u, password: "" };
+        syncRecordToFirestore("users", sanitizedUser.id, sanitizedUser);
+        syncUserInviteToFirestore(sanitizedUser, currentUser.email);
+      });
     }
   };
 
@@ -628,6 +1687,12 @@ export default function App() {
     setConfig(newConfig);
     saveState({ config: newConfig });
     syncRecordToFirestore("config", "company_config", newConfig);
+    if (newConfig.leaveTypesConfig && newConfig.leaveTypesConfig.length > 0 && currentUser?.role === "Administrator") {
+      syncBatchRecordsToFirestore(
+        "leave_types",
+        newConfig.leaveTypesConfig.map((lt) => ({ id: lt.id, data: lt }))
+      );
+    }
   };
 
   const handleUpdateLogs = (newLogs: ActivityLog[]) => {
@@ -722,6 +1787,196 @@ export default function App() {
     newStructures.forEach(s => syncRecordToFirestore("employee_salary_structures", s.id, s));
   };
 
+  // Salary Adjustment Workflow Handlers
+  const handleSaveSalaryAdjustment = async (input: {
+    existingRequest?: SalaryAdjustmentRequest | null;
+    employee: Employee;
+    departmentName: string;
+    currentBasicSalary: number;
+    proposedBasicSalary: number;
+    adjustmentType: SalaryAdjustmentType;
+    effectiveDate: string;
+    reason: string;
+    submitForApproval: boolean;
+    supportingDocuments?: SalaryAdjustmentDocument[];
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) {
+      return { ok: false, error: "Authentication session missing." };
+    }
+    const res = await saveSalaryAdjustmentRequest({
+      ...input,
+      actor: currentUser,
+    });
+    if (!res.ok || !res.record) {
+      return { ok: false, error: res.error || "Failed to save salary adjustment request." };
+    }
+    const saved = res.record;
+    setSalaryAdjustments(prev => {
+      const exists = prev.some(item => item.id === saved.id);
+      const next = exists ? prev.map(item => (item.id === saved.id ? saved : item)) : [saved, ...prev];
+      saveState({ salaryAdjustments: next });
+      return next;
+    });
+    handleLogAction(
+      "Salary Adjustments",
+      input.submitForApproval ? "Submit Salary Adjustment" : "Save Salary Adjustment Draft",
+      saved.requestRefNo,
+      `${input.submitForApproval ? "Submitted" : "Saved draft"} ${saved.adjustmentType} for ${saved.employeeName} (${saved.employeeId}), effective ${saved.effectiveDate}.`
+    );
+    return { ok: true };
+  };
+
+  const applyDecisionResultToState = (res: {
+    adjustment?: SalaryAdjustmentRequest;
+    updatedStructure?: EmployeeSalaryStructure;
+    createdNotification?: EmployeeNotification;
+  }) => {
+    if (res.adjustment) {
+      const updatedAdj = res.adjustment;
+      setSalaryAdjustments(prev => {
+        const exists = prev.some(item => item.id === updatedAdj.id);
+        const next = exists ? prev.map(item => (item.id === updatedAdj.id ? updatedAdj : item)) : [updatedAdj, ...prev];
+        saveState({ salaryAdjustments: next });
+        return next;
+      });
+    }
+    if (res.updatedStructure) {
+      const updatedStruct = res.updatedStructure;
+      setSalaryStructures(prev => {
+        const exists = prev.some(s => s.id === updatedStruct.id || s.employeeId === updatedStruct.employeeId);
+        const next = exists
+          ? prev.map(s => (s.id === updatedStruct.id || s.employeeId === updatedStruct.employeeId ? updatedStruct : s))
+          : [...prev, updatedStruct];
+        saveState({ salaryStructures: next });
+        return next;
+      });
+    }
+    if (res.createdNotification) {
+      const notif = res.createdNotification;
+      setNotifications(prev => {
+        if (prev.some(n => n.id === notif.id)) return prev;
+        const next = [notif, ...prev];
+        saveState({ notifications: next });
+        return next;
+      });
+    }
+  };
+
+  const handleReviewSalaryAdjustment = async (input: {
+    adjustment: SalaryAdjustmentRequest;
+    decision: "Approved" | "Rejected" | "Cancelled";
+    comments: string;
+  }): Promise<{ ok: boolean; alreadyProcessed?: boolean; adjustment?: SalaryAdjustmentRequest; error?: string }> => {
+    if (!currentUser) {
+      return { ok: false, error: "Authentication session missing." };
+    }
+    const existingStructure = salaryStructures.find(s => s.employeeId === input.adjustment.employeeId) || null;
+    const res = await executeSalaryAdjustmentDecision({
+      adjustment: input.adjustment,
+      decision: input.decision,
+      comments: input.comments,
+      actor: currentUser,
+      existingStructure,
+    });
+    applyDecisionResultToState(res);
+
+    if (res.ok && res.adjustment) {
+      handleLogAction(
+        "Salary Adjustments",
+        input.decision === "Approved"
+          ? res.adjustment.applicationStatus === "Applied"
+            ? "Approve & Apply Salary Adjustment"
+            : "Approve & Schedule Salary Adjustment"
+          : `${input.decision} Salary Adjustment`,
+        res.adjustment.requestRefNo,
+        `Salary adjustment ${res.adjustment.requestRefNo} for ${res.adjustment.employeeName} (${res.adjustment.employeeId}) marked ${res.adjustment.status} (${res.adjustment.applicationStatus}).`
+      );
+    }
+    return {
+      ok: res.ok,
+      alreadyProcessed: res.alreadyProcessed,
+      adjustment: res.adjustment,
+      error: res.error,
+    };
+  };
+
+  const handleRetrySalaryAdjustment = async (
+    adjustment: SalaryAdjustmentRequest
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) {
+      return { ok: false, error: "Authentication session missing." };
+    }
+    const existingStructure = salaryStructures.find(s => s.employeeId === adjustment.employeeId) || null;
+    const res = await executeSalaryAdjustmentDecision({
+      adjustment,
+      decision: "Approved",
+      comments: adjustment.approvalComments || "Manual retry of official salary record update.",
+      actor: currentUser,
+      existingStructure,
+    });
+    applyDecisionResultToState(res);
+    if (res.ok && res.adjustment) {
+      handleLogAction(
+        "Salary Adjustments",
+        "Retry Apply Salary Adjustment",
+        res.adjustment.requestRefNo,
+        `Retried application of ${res.adjustment.requestRefNo} for ${res.adjustment.employeeName}: ${res.adjustment.applicationStatus}.`
+      );
+    }
+    return { ok: res.ok, error: res.error };
+  };
+
+  const handleRunScheduledSalaryAdjustments = async (): Promise<{ appliedCount: number; failedCount: number }> => {
+    if (!currentUser) return { appliedCount: 0, failedCount: 0 };
+    const canApproveAdj =
+      currentUser.role === "Administrator" ||
+      currentUser.role === "HR Officer" ||
+      hasPermission(currentRolePermissions, "payroll", "approve", "salary_adjustments");
+    if (!canApproveAdj) return { appliedCount: 0, failedCount: 0 };
+    const summary = await processDueScheduledAdjustments({
+      adjustments: salaryAdjustments,
+      salaryStructures,
+      actor: currentUser,
+    });
+    summary.results.forEach(res => applyDecisionResultToState(res));
+    if (summary.appliedCount > 0) {
+      handleLogAction(
+        "Salary Adjustments",
+        "Auto-Apply Scheduled Adjustments",
+        todayIsoDate(),
+        `Applied ${summary.appliedCount} scheduled salary adjustment(s) whose effective date has arrived.`
+      );
+    }
+    return { appliedCount: summary.appliedCount, failedCount: summary.failedCount };
+  };
+
+  const handleLogPayslipAccess = (
+    action: "View Payslip" | "Download Payslip" | "Print Payslip" | "View Approved Salary Record",
+    referenceId: string,
+    referenceLabel: string
+  ) => {
+    if (!currentUser) return;
+    const matchedEmp =
+      currentUser.employeeId ||
+      employees.find(e => e.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase())?.employeeId;
+    if (!matchedEmp) return;
+
+    const cleanId = `PAL_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const accessLog: PayslipAccessLog = {
+      id: cleanId,
+      employeeId: matchedEmp,
+      userId: auth.currentUser?.uid || currentUser.id,
+      userEmail: currentUser.email,
+      action,
+      referenceId,
+      referenceLabel,
+      timestamp: nowIsoTimestamp(),
+    };
+    if (auth.currentUser) {
+      syncRecordToFirestore("payslip_access_logs", accessLog.id, accessLog).catch(() => {});
+    }
+  };
+
   const handleUpdatePayrollRecords = (newRecords: PayrollRecord[]) => {
     setPayrollRecords(newRecords);
     saveState({ payrollRecords: newRecords });
@@ -794,6 +2049,11 @@ export default function App() {
       holidays,
       attendance,
       leaves,
+      leaveEntitlements,
+      leaveBalances,
+      leaveCarryOvers,
+      leaveAdjustments,
+      leaveAuditLogs,
       familyMembers,
       medicalExpenses,
       config: config!,
@@ -804,6 +2064,7 @@ export default function App() {
       taxConfig: taxConfig || undefined,
       payrollPeriods,
       salaryStructures,
+      salaryAdjustments,
       payrollRecords,
       payslips,
       payslipDistributionLogs,
@@ -815,12 +2076,18 @@ export default function App() {
       hrRequests,
       notifications,
       driveAssociations,
+      trainingRecords,
+      performanceEvaluations,
+      employeeBenefits,
     };
     if (currentUser?.role === "Employee") {
       return;
     }
     const updatedLogs = logActivity(currentState, module, action, record, details);
     setLogs(updatedLogs);
+    if (updatedLogs.length > 0 && currentUser?.role !== "Auditor") {
+      syncRecordToFirestore("logs", updatedLogs[0].id, updatedLogs[0]);
+    }
   };
 
   const completeAuthenticatedSession = async (
@@ -846,45 +2113,141 @@ export default function App() {
       return;
     }
 
-    // Fetch authoritative remote user profile from Firestore if present on hrms-main-2d0ac
+    // Fetch authoritative remote user profile + any Administrator-provisioned invite bound to this verified email
     let remoteUserDoc: User | null = null;
+    let inviteDoc = null;
     try {
-      const snap = await getDoc(doc(db, "users", refreshedUser.uid));
+      const [snap, fetchedInvite] = await Promise.all([
+        getDoc(doc(db, "users", refreshedUser.uid)),
+        fetchOwnUserInvite(emailNorm),
+      ]);
       if (snap.exists()) {
         remoteUserDoc = snap.data() as User;
       }
+      inviteDoc = fetchedInvite;
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, `users/${refreshedUser.uid}`);
     }
 
-    const foundUser = remoteUserDoc || users.find(u => u.email.toLowerCase() === emailNorm);
-    const targetRole: UserRole = isAuthorizedAdminException(emailNorm) ? "Administrator" : (foundUser?.role || "Employee");
-
-    // Match employee case-insensitively locally, or query Firestore by email on fresh devices
-    let matchingEmployee = employees.find(e => e.email.trim().toLowerCase() === emailNorm);
-    if (!matchingEmployee && !foundUser?.employeeId) {
-      try {
-        const empSnap = await getDocs(query(collection(db, "employees"), where("email", "==", emailNorm)));
-        if (!empSnap.empty) {
-          matchingEmployee = empSnap.docs[0].data() as Employee;
-        }
-      } catch {
-        // Fallback to local state if query not permitted or empty
-      }
-    }
-    const linkedEmployeeId = foundUser?.employeeId || matchingEmployee?.employeeId;
-
-    // MANDATORY: If role is Employee, it MUST be linked to an employee record
-    if (targetRole === "Employee" && !linkedEmployeeId) {
+    const foundLocalUser = users.find(u => u.email.toLowerCase() === emailNorm);
+    const effectiveStatus = remoteUserDoc?.status || inviteDoc?.status || foundLocalUser?.status;
+    if (effectiveStatus === "Inactive" || effectiveStatus === "Suspended") {
       await signOut(auth);
-      setLoginError("Your account is not linked to an employee record. Please contact the HR Department to link your employee profile.");
+      setLoginError(`Your account is currently ${effectiveStatus}. Please contact your System Administrator.`);
       return;
+    }
+
+    const foundUser = remoteUserDoc || foundLocalUser;
+    const isBootstrapAdmin = isAuthorizedAdminException(emailNorm);
+    const hasInvitePromotion =
+      Boolean(inviteDoc) &&
+      (!remoteUserDoc ||
+        (remoteUserDoc.role === "Employee" && inviteDoc!.role !== "Employee") ||
+        (!remoteUserDoc.employeeId && Boolean(inviteDoc!.employeeId)));
+
+    let targetRole: UserRole = isBootstrapAdmin
+      ? "Administrator"
+      : hasInvitePromotion && inviteDoc
+        ? inviteDoc.role
+        : remoteUserDoc?.role || inviteDoc?.role || foundLocalUser?.role || "Employee";
+
+    const candidateEmpId =
+      (hasInvitePromotion ? inviteDoc?.employeeId : undefined) ||
+      remoteUserDoc?.employeeId ||
+      inviteDoc?.employeeId ||
+      foundLocalUser?.employeeId;
+
+    // Query Firestore via UID, normalized emailLower, and case-insensitive email variants
+    const empQueryResult = await fetchCandidateEmployeesFromFirestore(
+      refreshedUser.uid,
+      refreshedUser.email || emailNorm,
+      candidateEmpId
+    );
+    const hasAuthoritativeRemote =
+      empQueryResult.queryCount > 0 &&
+      empQueryResult.permissionDeniedCount < empQueryResult.queryCount;
+    const candidatePool = hasAuthoritativeRemote
+      ? empQueryResult.candidates
+      : employees.filter((e) => e && e.employeeId && !e.isDeleted);
+
+    const linkResolution = resolveEmployeeLinkCandidates({
+      uid: refreshedUser.uid,
+      email: refreshedUser.email || emailNorm,
+      employees: candidatePool,
+      userDoc: remoteUserDoc || foundLocalUser || null,
+      inviteDoc,
+      targetRole,
+    });
+
+    const isConflictOrInactive =
+      linkResolution.status === "duplicate_employees" ||
+      linkResolution.status === "uid_conflict" ||
+      linkResolution.status === "uid_mismatch" ||
+      linkResolution.status === "inactive_employee";
+
+    if (isConflictOrInactive || (targetRole === "Employee" && !linkResolution.ok)) {
+      await signOut(auth);
+      setVerifiedAuthUid(null);
+      setCurrentUser(null);
+      saveState({ currentUser: null });
+      setLoginError(linkResolution.errorMessage || NO_MATCHING_EMPLOYEE_MSG);
+      return;
+    }
+
+    if (
+      !isBootstrapAdmin &&
+      !hasInvitePromotion &&
+      (!remoteUserDoc?.role || remoteUserDoc.role === "Employee") &&
+      !inviteDoc?.role &&
+      linkResolution.ok &&
+      linkResolution.employee?.role
+    ) {
+      targetRole = linkResolution.employee.role;
+    }
+
+    const linkedEmployeeId = linkResolution.ok
+      ? linkResolution.employee?.employeeId || candidateEmpId
+      : candidateEmpId;
+
+    if (linkResolution.ok && linkResolution.employee && linkResolution.needsUidBinding) {
+      const bindRes = await bindOwnUidToEmployeeDoc(
+        linkResolution.employee,
+        refreshedUser.uid,
+        refreshedUser.email || emailNorm,
+        targetRole
+      );
+      if (!bindRes.ok) {
+        await signOut(auth);
+        setVerifiedAuthUid(null);
+        setCurrentUser(null);
+        saveState({ currentUser: null });
+        setLoginError(
+          bindRes.error ||
+            "Automatic employee account linking could not be completed. Please contact HR Administration."
+        );
+        return;
+      }
+      if (bindRes.auditLog && targetRole !== "Employee" && targetRole !== "Auditor") {
+        setLogs((prev) => {
+          const next = [bindRes.auditLog!, ...prev].slice(0, 500);
+          saveState({ logs: next });
+          return next;
+        });
+      }
     }
 
     const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
     const userToLogin: User = foundUser ? {
       ...foundUser,
       id: refreshedUser.uid,
+      fullName:
+        foundUser.fullName ||
+        inviteDoc?.fullName ||
+        linkResolution.employee?.fullName ||
+        refreshedUser.displayName ||
+        emailNorm.split("@")[0],
+      email: emailNorm,
+      password: "",
       role: targetRole,
       employeeId: linkedEmployeeId,
       emailVerified: true,
@@ -892,7 +2255,11 @@ export default function App() {
       lastLogin: nowStamp
     } : {
       id: refreshedUser.uid,
-      fullName: refreshedUser.displayName || emailNorm.split("@")[0],
+      fullName:
+        inviteDoc?.fullName ||
+        linkResolution.employee?.fullName ||
+        refreshedUser.displayName ||
+        emailNorm.split("@")[0],
       email: emailNorm,
       password: "",
       role: targetRole,
@@ -911,26 +2278,45 @@ export default function App() {
 
     setUsers(updatedUsers);
     saveState({ users: updatedUsers });
+    setActiveFirebaseUserRole(targetRole);
+    setFirebaseNotice(null);
+    sessionRestoredForUidRef.current = refreshedUser.uid;
 
     if (remoteUserDoc && targetRole !== "Administrator") {
       try {
-        await updateDoc(doc(db, "users", refreshedUser.uid), {
+        const selfUpdatePayload: Record<string, any> = {
           lastLogin: nowStamp,
           emailVerified: true,
-        });
+          status: "Active",
+          ownerUid: refreshedUser.uid,
+        };
+        if (hasInvitePromotion && inviteDoc) {
+          selfUpdatePayload.role = inviteDoc.role;
+          selfUpdatePayload.employeeId = inviteDoc.employeeId ?? null;
+        } else if (linkedEmployeeId && remoteUserDoc.employeeId !== linkedEmployeeId) {
+          selfUpdatePayload.employeeId = linkedEmployeeId;
+        }
+        await updateDoc(doc(db, "users", refreshedUser.uid), selfUpdatePayload);
       } catch (uErr) {
-        handleFirestoreError(uErr, OperationType.UPDATE, `users/${refreshedUser.uid}`);
+        handleFirestoreError(uErr, OperationType.UPDATE, `users/${refreshedUser.uid}`, targetRole);
       }
     } else {
-      const sanitizedUserPayload = { ...userToLogin, password: "" };
+      const sanitizedUserPayload = { ...userToLogin, password: "", ownerUid: refreshedUser.uid };
       await syncRecordToFirestore("users", userToLogin.id, sanitizedUserPayload);
     }
+    setVerifiedAuthUid(refreshedUser.uid);
+    setAuthReady(true);
     handleUpdateCurrentUser(userToLogin);
 
     // Hydrate authorized collections from Cloud Firestore
     setCloudHydrating(true);
     try {
       const hydrated = await hydrateWorkspaceFromFirestore(userToLogin);
+      const effectiveRoles = hydrated.roles || roles;
+      const effectiveRolePerms = hydrated.rolePermissions || rolePermissions;
+      const effPerms = resolveUserPermissions(userToLogin, effectiveRoles, effectiveRolePerms);
+      const roleObj = effectiveRoles.find(r => r.id === targetRole || r.name === targetRole);
+
       if (targetRole === "Employee") {
         const mergedLocal: AppState = {
           users: [userToLogin],
@@ -939,6 +2325,11 @@ export default function App() {
           holidays: hydrated.holidays || holidays,
           attendance: hydrated.attendance || attendance,
           leaves: hydrated.leaves || leaves,
+          leaveEntitlements: hydrated.leaveEntitlements || leaveEntitlements,
+          leaveBalances: hydrated.leaveBalances || leaveBalances,
+          leaveCarryOvers: hydrated.leaveCarryOvers || leaveCarryOvers,
+          leaveAdjustments: hydrated.leaveAdjustments || leaveAdjustments,
+          leaveAuditLogs: [],
           familyMembers: hydrated.familyMembers || familyMembers,
           medicalExpenses: hydrated.medicalExpenses || medicalExpenses,
           config: hydrated.config || config!,
@@ -949,26 +2340,30 @@ export default function App() {
           taxConfig: (hydrated.taxConfig || taxConfig)!,
           payrollPeriods: hydrated.payrollPeriods || payrollPeriods,
           salaryStructures: hydrated.salaryStructures || salaryStructures,
+          salaryAdjustments: hydrated.salaryAdjustments || salaryAdjustments,
           payrollRecords: hydrated.payrollRecords || payrollRecords,
           payslips: hydrated.payslips || payslips,
           payslipDistributionLogs: [],
           payrollApprovals: [],
           payrollImportLogs: [],
           payrollSettings: (hydrated.payrollSettings || payrollSettings)!,
-          roles: hydrated.roles || roles,
-          rolePermissions: hydrated.rolePermissions || rolePermissions,
+          roles: effectiveRoles,
+          rolePermissions: effectiveRolePerms,
           hrRequests: hydrated.hrRequests || hrRequests,
           notifications: hydrated.notifications || notifications,
           driveAssociations: hydrated.driveAssociations || driveAssociations,
+          trainingRecords: hydrated.trainingRecords || trainingRecords,
+          performanceEvaluations: hydrated.performanceEvaluations || performanceEvaluations,
+          employeeBenefits: hydrated.employeeBenefits || employeeBenefits,
         };
         const scoped = scopeAppStateForEmployee(mergedLocal, linkedEmployeeId, userToLogin);
         applyHydratedState(scoped);
-        const currentParse = parseTabPermission(activeTab);
-        if (EMPLOYEE_BLOCKED_ADMIN_MODULES.has(currentParse.moduleId)) {
-          setActiveTab("dashboard");
-        }
       } else {
         applyHydratedState(hydrated);
+      }
+
+      if (!checkCanAccessTab(activeTab, effPerms, targetRole, roleObj?.status)) {
+        setActiveTab(resolveFirstPermittedTab(effPerms, targetRole));
       }
       await verifyFirebaseConnection();
     } finally {
@@ -983,6 +2378,11 @@ export default function App() {
         holidays,
         attendance,
         leaves,
+        leaveEntitlements,
+        leaveBalances,
+        leaveCarryOvers,
+        leaveAdjustments,
+        leaveAuditLogs,
         familyMembers,
         medicalExpenses,
         config: config!,
@@ -993,6 +2393,7 @@ export default function App() {
         taxConfig: taxConfig || undefined,
         payrollPeriods,
         salaryStructures,
+        salaryAdjustments,
         payrollRecords,
         payslips,
         payslipDistributionLogs,
@@ -1004,6 +2405,9 @@ export default function App() {
         hrRequests,
         notifications,
         driveAssociations,
+        trainingRecords,
+        performanceEvaluations,
+        employeeBenefits,
       };
       const updatedLogs = logActivity(currentState, "Security", "Operator Login", emailNorm, `Operator logged in from portal IP (${targetRole})`);
       setLogs(updatedLogs);
@@ -1038,6 +2442,7 @@ export default function App() {
     const emailNorm = loginEmail.trim().toLowerCase();
 
     setLoginLoading(true);
+    isAuthenticatingRef.current = true;
 
     try {
       let userCred;
@@ -1086,6 +2491,7 @@ export default function App() {
       console.warn("Authentication notice:", authErr?.code || authErr?.message);
       setLoginError(getFirebaseErrorMessage(authErr, "Authentication failed. Please check your credentials."));
     } finally {
+      isAuthenticatingRef.current = false;
       setLoginLoading(false);
     }
   };
@@ -1101,6 +2507,7 @@ export default function App() {
     }
     setMfaError("");
     setMfaLoading(true);
+    isAuthenticatingRef.current = true;
     try {
       const totpHint = mfaResolver.hints.find(
         h => h.factorId === TotpMultiFactorGenerator.FACTOR_ID
@@ -1119,6 +2526,7 @@ export default function App() {
     } catch (err: any) {
       setMfaError(getFirebaseErrorMessage(err, "Invalid verification code. Please check your authenticator app and try again."));
     } finally {
+      isAuthenticatingRef.current = false;
       setMfaLoading(false);
     }
   };
@@ -1280,11 +2688,15 @@ export default function App() {
     setFamilyMembers([]);
     setMedicalExpenses([]);
     setSalaryStructures([]);
+    setSalaryAdjustments([]);
     setPayrollRecords([]);
     setPayslips([]);
     setHrRequests([]);
     setNotifications([]);
     setDriveAssociations([]);
+    setTrainingRecords([]);
+    setPerformanceEvaluations([]);
+    setEmployeeBenefits([]);
     setLogs([]);
     setEmailLogs([]);
     handleUpdateCurrentUser(null);
@@ -1305,8 +2717,8 @@ export default function App() {
     handleUpdateCurrentUser(updatedUser);
 
     if (auth.currentUser) {
-      updateDoc(doc(db, "users", currentUser.id), { fullName }).catch(err =>
-        handleFirestoreError(err, OperationType.UPDATE, `users/${currentUser.id}`)
+      updateDoc(doc(db, "users", auth.currentUser.uid), { fullName }).catch(err =>
+        handleFirestoreError(err, OperationType.UPDATE, `users/${auth.currentUser?.uid || currentUser.id}`, currentUser.role)
       );
     }
     handleLogAction("Profile", "Self Profile Updated", targetEmail, "Operator modified their account profile metadata");
@@ -1342,24 +2754,7 @@ export default function App() {
   };
 
   // ESS & HR Request Workflow Handlers
-  const handleUpdateLeavesFromESS = async (updatedLeaves: LeaveRecord[], syncItem?: LeaveRecord) => {
-    handleUpdateLeaves(updatedLeaves);
-    if (syncItem) {
-      if (currentUser?.role === "Employee" && syncItem.status === "Cancelled") {
-        const cleanId = syncItem.id.replace(/[^a-zA-Z0-9_\-]/g, "_");
-        try {
-          await updateDoc(doc(db, "leaves", cleanId), {
-            status: "Cancelled",
-            updatedDate: syncItem.updatedDate || new Date().toISOString().replace("T", " ").substring(0, 19),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `leaves/${cleanId}`);
-        }
-      } else {
-        await syncRecordToFirestore("leaves", syncItem.id, syncItem);
-      }
-    }
-  };
+  // (Employee self-service leave booking/cancellation has been retired; leave registration is HR/Admin only.)
 
   const handleSubmitHRRequest = async (req: HRRequest): Promise<boolean> => {
     if (!currentUser) return false;
@@ -1415,7 +2810,7 @@ export default function App() {
         });
         return true;
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `hr_requests/${cleanId}`);
+        handleFirestoreError(err, OperationType.UPDATE, `hr_requests/${cleanId}`, currentUser.role);
         return false;
       }
     }
@@ -1564,7 +2959,7 @@ export default function App() {
             : { readByUserIds: nextReadBy }
         );
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `notifications/${cleanId}`);
+        handleFirestoreError(err, OperationType.UPDATE, `notifications/${cleanId}`, currentUser.role);
       }
     }
   };
@@ -1589,9 +2984,14 @@ export default function App() {
   const handleAddEmployee = (emp: Employee): boolean => {
     const exists = employees.some(e => e.employeeId.toLowerCase() === emp.employeeId.toLowerCase());
     if (exists) return false;
-    const updated = [...employees, emp];
+    const normalizedEmp: Employee = {
+      ...emp,
+      email: normalizeEmail(emp.email),
+      emailLower: normalizeEmail(emp.email),
+    };
+    const updated = [...employees, normalizedEmp];
     handleUpdateEmployees(updated);
-    syncRecordToFirestore("employees", emp.employeeId, emp);
+    syncRecordToFirestore("employees", normalizedEmp.employeeId, normalizedEmp);
     return true;
   };
 
@@ -1613,7 +3013,11 @@ export default function App() {
         duplicateErrors.push(`Employee ID '${emp.employeeId}' already exists in system.`);
       } else {
         existingIds.add(upperId);
-        validToInsert.push(emp);
+        validToInsert.push({
+          ...emp,
+          email: normalizeEmail(emp.email),
+          emailLower: normalizeEmail(emp.email),
+        });
       }
     });
 
@@ -1650,9 +3054,14 @@ export default function App() {
     };
   };
   const handleUpdateEmployee = (emp: Employee) => {
-    const updated = employees.map(e => e.employeeId === emp.employeeId ? emp : e);
+    const normalizedEmp: Employee = {
+      ...emp,
+      email: normalizeEmail(emp.email),
+      emailLower: normalizeEmail(emp.email),
+    };
+    const updated = employees.map(e => e.employeeId === normalizedEmp.employeeId ? normalizedEmp : e);
     handleUpdateEmployees(updated);
-    syncRecordToFirestore("employees", emp.employeeId, emp);
+    syncRecordToFirestore("employees", normalizedEmp.employeeId, normalizedEmp);
   };
   const handleDeleteEmployee = (id: string): boolean => {
     if (!hasPermission(currentRolePermissions, "employees", "delete") || !currentUser) return false;
@@ -1680,10 +3089,14 @@ export default function App() {
   const handleDeleteUser = (id: string): boolean => {
     if (!hasPermission(currentRolePermissions, "settings", "delete")) return false;
     if (currentUser?.id === id) return false;
+    const deletedTarget = users.find(u => u.id === id);
     const updated = users.filter(u => u.id !== id);
     setUsers(updated);
     saveState({ users: updated });
     deleteRecordFromFirestore("users", id);
+    if (deletedTarget?.email) {
+      deleteUserInviteFromFirestore(deletedTarget.email);
+    }
     handleLogAction("Administration", "Delete User", id, `System user ${id} permanently removed`);
     return true;
   };
@@ -1755,35 +3168,517 @@ export default function App() {
     return true;
   };
 
-  // Leaves Add
+  // Leave Management Ledger Helpers & Handlers (HR Officer & Administrator Only)
+  const isAuthorizedHRLeaveOperator = (): boolean => {
+    if (!currentUser) return false;
+    return (
+      currentUser.role === "Administrator" ||
+      currentUser.role === "HR Officer" ||
+      currentUser.role === "HR Manager"
+    );
+  };
+
+  const getActiveLeaveTypesList = (): LeaveTypeConfig[] => {
+    if (config?.leaveTypesConfig && config.leaveTypesConfig.length > 0) {
+      return config.leaveTypesConfig.filter(lt => lt.status === "Active");
+    }
+    return Object.entries(config?.leaveAllocations || { "Annual Leave": 20, "Sick Leave": 12 }).map(([name, val], idx) => ({
+      id: `LT00${idx + 1}`,
+      name,
+      code: name.split(" ").map(w => w[0]).join("").toUpperCase(),
+      description: `${name} Policy`,
+      annualEntitlement: Number(val || 0),
+      isPaid: !name.toLowerCase().includes("unpaid"),
+      accrualRule: "Annual",
+      carryForwardEligible: name.toLowerCase().includes("annual"),
+      maxCarryForwardDays: name.toLowerCase().includes("annual") ? 10 : 0,
+      expirationPeriodMonths: 12,
+      requiresSupportingDocument: name.toLowerCase().includes("sick") || name.toLowerCase().includes("maternity"),
+      status: "Active",
+    }));
+  };
+
+  const buildRecomputedEmployeeBalances = (
+    empId: string,
+    leaveYear: string,
+    nextLeaves: LeaveRecord[],
+    nextEntitlements: LeaveEntitlement[],
+    nextCarryOvers: LeaveCarryOverRecord[],
+    nextAdjustments: LeaveBalanceAdjustment[]
+  ): EmployeeLeaveBalance[] => {
+    const emp = employees.find(e => e.employeeId === empId);
+    const deptName = emp ? departments.find(d => d.id === emp.departmentId)?.name || emp.departmentId : undefined;
+    const activeTypes = getActiveLeaveTypesList();
+    return activeTypes.map(lt =>
+      calculateEmployeeLeaveBalance(empId, lt, leaveYear, nextLeaves, 0, 0, {
+        employee: emp,
+        departmentName: deptName,
+        leaveEntitlements: nextEntitlements,
+        leaveCarryOvers: nextCarryOvers,
+        leaveAdjustments: nextAdjustments,
+      })
+    );
+  };
+
+  const upsertBalancesInState = (updatedForEmp: EmployeeLeaveBalance[]) => {
+    if (updatedForEmp.length === 0) return leaveBalances;
+    const map = new Map<string, EmployeeLeaveBalance>(leaveBalances.map(b => [b.id, b]));
+    updatedForEmp.forEach(b => map.set(b.id, b));
+    const merged: EmployeeLeaveBalance[] = Array.from(map.values());
+    setLeaveBalances(merged);
+    saveState({ leaveBalances: merged });
+    return merged;
+  };
+
+  const createLeaveAuditEntry = (action: string, entity: string, details: string): ActivityLog => {
+    const stamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+    return {
+      id: `LVAUD_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+      timestamp: stamp,
+      userId: currentUser?.id || "SYSTEM",
+      userEmail: currentUser?.email || "system@ethiopianre.com",
+      userRole: currentUser?.role || "System",
+      module: "Leave Management",
+      action,
+      recordEntity: entity,
+      details,
+    };
+  };
+
   const handleAddLeave = (rec: LeaveRecord): boolean => {
-    handleUpdateLeaves([rec, ...leaves]);
-    syncRecordToFirestore("leaves", rec.id, rec);
+    if (!isAuthorizedHRLeaveOperator() || !hasPermission(currentRolePermissions, "leaves", "create")) {
+      showError("Only HR Officers and Administrators can register employee leave.", "Access Denied");
+      return false;
+    }
+    const emp = employees.find(e => e.employeeId === rec.employeeId);
+    const dept = emp ? departments.find(d => d.id === emp.departmentId) : undefined;
+    const targetYear = inferLeaveYear(rec);
+    const enrichedRec: LeaveRecord = {
+      ...rec,
+      leaveYear: targetYear,
+      employeeName: rec.employeeName || emp?.fullName || rec.employeeId,
+      employeeEmail: rec.employeeEmail || emp?.email,
+      departmentId: rec.departmentId || emp?.departmentId,
+      departmentName: rec.departmentName || dept?.name,
+      ownerUid: rec.ownerUid || emp?.uid || undefined,
+    };
+    const nextLeaves = [enrichedRec, ...leaves];
+    handleUpdateLeaves(nextLeaves);
+
+    const recomputed = buildRecomputedEmployeeBalances(
+      enrichedRec.employeeId,
+      targetYear,
+      nextLeaves,
+      leaveEntitlements,
+      leaveCarryOvers,
+      leaveAdjustments
+    );
+    upsertBalancesInState(recomputed);
+
+    const auditEntry = createLeaveAuditEntry(
+      "Register Leave",
+      enrichedRec.leaveRefNo || enrichedRec.id,
+      `Registered ${enrichedRec.daysCount} day(s) of ${enrichedRec.leaveType} (${targetYear}) for ${enrichedRec.employeeName} (${enrichedRec.employeeId})`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    commitLeaveLedgerBatch({
+      leaves: [enrichedRec],
+      balances: recomputed,
+      auditLog: auditEntry,
+    });
     return true;
   };
+
   const handleUpdateLeaveRecord = (rec: LeaveRecord) => {
-    const updated = leaves.map(l => l.id === rec.id ? rec : l);
-    handleUpdateLeaves(updated);
-    syncRecordToFirestore("leaves", rec.id, rec);
+    if (!isAuthorizedHRLeaveOperator() || (!hasPermission(currentRolePermissions, "leaves", "edit") && !hasPermission(currentRolePermissions, "leaves", "approve"))) {
+      showError("Only HR Officers and Administrators can modify leave records.", "Access Denied");
+      return;
+    }
+    const emp = employees.find(e => e.employeeId === rec.employeeId);
+    const dept = emp ? departments.find(d => d.id === emp.departmentId) : undefined;
+    const targetYear = inferLeaveYear(rec);
+    const enrichedRec: LeaveRecord = {
+      ...rec,
+      leaveYear: targetYear,
+      employeeName: rec.employeeName || emp?.fullName || rec.employeeId,
+      employeeEmail: rec.employeeEmail || emp?.email,
+      departmentId: rec.departmentId || emp?.departmentId,
+      departmentName: rec.departmentName || dept?.name,
+      ownerUid: rec.ownerUid || emp?.uid || undefined,
+    };
+    const nextLeaves = leaves.map(l => (l.id === enrichedRec.id ? enrichedRec : l));
+    handleUpdateLeaves(nextLeaves);
+
+    const recomputed = buildRecomputedEmployeeBalances(
+      enrichedRec.employeeId,
+      targetYear,
+      nextLeaves,
+      leaveEntitlements,
+      leaveCarryOvers,
+      leaveAdjustments
+    );
+    upsertBalancesInState(recomputed);
+
+    const auditEntry = createLeaveAuditEntry(
+      enrichedRec.status === "Cancelled" ? "Cancel Leave Record" : "Update Leave Record",
+      enrichedRec.leaveRefNo || enrichedRec.id,
+      `Updated ${enrichedRec.leaveType} (${enrichedRec.startDate} to ${enrichedRec.endDate}, ${enrichedRec.daysCount} d, Status: ${enrichedRec.status}) for ${enrichedRec.employeeId}`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    commitLeaveLedgerBatch({
+      leaves: [enrichedRec],
+      balances: recomputed,
+      auditLog: auditEntry,
+    });
   };
+
   const handleDeleteLeaveRecord = (id: string): boolean => {
-    if (!hasPermission(currentRolePermissions, "leaves", "delete") || !currentUser) return false;
-    
+    if (!isAuthorizedHRLeaveOperator() || !hasPermission(currentRolePermissions, "leaves", "delete") || !currentUser) {
+      showError("Only authorized HR Officers or Administrators can delete leave records.", "Access Denied");
+      return false;
+    }
+
+    const record = leaves.find(l => l.id === id);
     const updated = leaves.filter(l => l.id !== id);
     handleUpdateLeaves(updated);
 
-    const record = leaves.find(l => l.id === id);
     if (record) {
-      const deletedRecord = {
+      const deletedRecord: LeaveRecord = {
         ...record,
         isDeleted: true,
         deletedAt: new Date().toISOString().replace("T", " ").substring(0, 19),
-        deletedBy: currentUser.email
+        deletedBy: currentUser.email,
       };
-      syncRecordToFirestore("leaves", id, deletedRecord);
+      const targetYear = inferLeaveYear(record);
+      const recomputed = buildRecomputedEmployeeBalances(
+        record.employeeId,
+        targetYear,
+        updated,
+        leaveEntitlements,
+        leaveCarryOvers,
+        leaveAdjustments
+      );
+      upsertBalancesInState(recomputed);
+
+      const auditEntry = createLeaveAuditEntry(
+        "Delete Leave Record",
+        record.leaveRefNo || record.id,
+        `Soft-deleted ${record.leaveType} (${record.daysCount} d) for ${record.employeeId}`
+      );
+      const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+      setLeaveAuditLogs(nextAudit);
+      saveState({ leaveAuditLogs: nextAudit });
+
+      commitLeaveLedgerBatch({
+        leaves: [deletedRecord],
+        balances: recomputed,
+        auditLog: auditEntry,
+      });
     }
     handleLogAction("Leave", "Delete Record", id, `Leave application ${id} soft-deleted`);
     return true;
+  };
+
+  const handleSaveLeaveCarryOver = async (record: LeaveCarryOverRecord): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAuthorizedHRLeaveOperator() || (!hasPermission(currentRolePermissions, "leaves", "approve") && !hasPermission(currentRolePermissions, "leaves", "edit"))) {
+      return { ok: false, error: "Only HR Officers and Administrators can manage leave carry-overs." };
+    }
+    const duplicate = leaveCarryOvers.some(
+      co =>
+        co.id !== record.id &&
+        co.employeeId === record.employeeId &&
+        co.sourceLeaveYear === record.sourceLeaveYear &&
+        co.destinationLeaveYear === record.destinationLeaveYear &&
+        co.status !== "Cancelled" &&
+        (co.leaveTypeId === record.leaveTypeId || co.leaveTypeName.toLowerCase() === record.leaveTypeName.toLowerCase())
+    );
+    if (duplicate) {
+      return {
+        ok: false,
+        error: `Carry-over already recorded for ${record.employeeId} (${record.leaveTypeName}: ${record.sourceLeaveYear} -> ${record.destinationLeaveYear}).`,
+      };
+    }
+
+    const exists = leaveCarryOvers.some(co => co.id === record.id);
+    const nextCarryOvers = exists
+      ? leaveCarryOvers.map(co => (co.id === record.id ? record : co))
+      : [record, ...leaveCarryOvers];
+    setLeaveCarryOvers(nextCarryOvers);
+    saveState({ leaveCarryOvers: nextCarryOvers });
+
+    const recomputed = buildRecomputedEmployeeBalances(
+      record.employeeId,
+      record.destinationLeaveYear,
+      leaves,
+      leaveEntitlements,
+      nextCarryOvers,
+      leaveAdjustments
+    );
+    upsertBalancesInState(recomputed);
+
+    const auditEntry = createLeaveAuditEntry(
+      "Carry-Over Approved",
+      `${record.employeeId}_${record.destinationLeaveYear}`,
+      `Recorded ${record.carryOverAmount} d carry-over for ${record.employeeName} (${record.leaveTypeName}: ${record.sourceLeaveYear} -> ${record.destinationLeaveYear})`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    const syncRes = await commitLeaveLedgerBatch({
+      carryOvers: [record],
+      balances: recomputed,
+      auditLog: auditEntry,
+    });
+    return syncRes.ok ? { ok: true } : { ok: false, error: syncRes.error };
+  };
+
+  const handleBatchSaveLeaveCarryOvers = async (
+    records: LeaveCarryOverRecord[],
+    sourceYear: string,
+    destinationYear: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAuthorizedHRLeaveOperator() || (!hasPermission(currentRolePermissions, "leaves", "approve") && !hasPermission(currentRolePermissions, "leaves", "edit"))) {
+      return { ok: false, error: "Only HR Officers and Administrators can process leave carry-overs." };
+    }
+    const existingKeys = new Set(
+      leaveCarryOvers
+        .filter(co => co.status !== "Cancelled")
+        .map(co => `${co.employeeId}|${co.leaveTypeName.toLowerCase()}|${co.sourceLeaveYear}|${co.destinationLeaveYear}`)
+    );
+    const newRecords = records.filter(
+      r => !existingKeys.has(`${r.employeeId}|${r.leaveTypeName.toLowerCase()}|${r.sourceLeaveYear}|${r.destinationLeaveYear}`)
+    );
+    if (newRecords.length === 0) {
+      return { ok: false, error: "All eligible carry-over records for these leave years have already been processed." };
+    }
+
+    const nextCarryOvers = [...newRecords, ...leaveCarryOvers];
+    setLeaveCarryOvers(nextCarryOvers);
+    saveState({ leaveCarryOvers: nextCarryOvers });
+
+    const allDestBalances = computeAllEmployeeLeaveBalances({
+      employees,
+      departments,
+      leaveTypes: getActiveLeaveTypesList(),
+      leaveYear: destinationYear,
+      leaves,
+      leaveEntitlements,
+      leaveCarryOvers: nextCarryOvers,
+      leaveAdjustments,
+    });
+    upsertBalancesInState(allDestBalances);
+
+    const auditEntry = createLeaveAuditEntry(
+      "Batch Carry-Over Processing",
+      `${sourceYear}->${destinationYear}`,
+      `Processed ${newRecords.length} carry-over record(s) from ${sourceYear} to ${destinationYear}`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    const syncRes = await commitLeaveLedgerBatch({
+      carryOvers: newRecords,
+      balances: allDestBalances,
+      auditLog: auditEntry,
+    });
+    return syncRes.ok ? { ok: true } : { ok: false, error: syncRes.error };
+  };
+
+  const handleSaveLeaveAdjustment = async (adj: LeaveBalanceAdjustment): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAuthorizedHRLeaveOperator() || (!hasPermission(currentRolePermissions, "leaves", "edit") && !hasPermission(currentRolePermissions, "leaves", "approve"))) {
+      return { ok: false, error: "Only HR Officers and Administrators can create leave balance adjustments." };
+    }
+    const emp = employees.find(e => e.employeeId === adj.employeeId);
+    const enrichedAdj: LeaveBalanceAdjustment = {
+      ...adj,
+      employeeName: adj.employeeName || emp?.fullName || adj.employeeId,
+      employeeEmail: adj.employeeEmail || emp?.email,
+      ownerUid: adj.ownerUid || emp?.uid || undefined,
+      recordedBy: adj.recordedBy || adj.performedBy || currentUser?.email || "system@ethiopianre.com",
+      dateRecorded: adj.dateRecorded || new Date().toISOString().split("T")[0],
+    };
+
+    const nextAdjustments = [enrichedAdj, ...leaveAdjustments];
+    setLeaveAdjustments(nextAdjustments);
+    saveState({ leaveAdjustments: nextAdjustments });
+
+    const recomputed = buildRecomputedEmployeeBalances(
+      enrichedAdj.employeeId,
+      enrichedAdj.leaveYear,
+      leaves,
+      leaveEntitlements,
+      leaveCarryOvers,
+      nextAdjustments
+    );
+    upsertBalancesInState(recomputed);
+
+    const auditEntry = createLeaveAuditEntry(
+      `Leave Adjustment (${enrichedAdj.adjustmentType})`,
+      enrichedAdj.id,
+      `Adjusted ${enrichedAdj.leaveTypeName} (${enrichedAdj.leaveYear}) by ${enrichedAdj.amount} d for ${enrichedAdj.employeeName} (${enrichedAdj.employeeId}). Reason: ${enrichedAdj.reason}`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    const syncRes = await commitLeaveLedgerBatch({
+      adjustments: [enrichedAdj],
+      balances: recomputed,
+      auditLog: auditEntry,
+    });
+    return syncRes.ok ? { ok: true } : { ok: false, error: syncRes.error };
+  };
+
+  const handleRecalculateLeaveBalances = async (
+    leaveYear: string
+  ): Promise<{ ok: boolean; updatedCount: number; createdEntitlements: number; error?: string }> => {
+    if (!isAuthorizedHRLeaveOperator() || (!hasPermission(currentRolePermissions, "leaves", "edit") && !hasPermission(currentRolePermissions, "leaves", "approve"))) {
+      return { ok: false, updatedCount: 0, createdEntitlements: 0, error: "Only HR Officers and Administrators can run leave balance recalculation." };
+    }
+    const activeEmps = employees.filter(e => !e.isDeleted && e.status === "Active");
+    const activeTypes = getActiveLeaveTypesList();
+    const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+
+    const existingEntMap = new Map(
+      leaveEntitlements.map(e => [`${e.employeeId}|${e.leaveTypeId}|${e.leaveYear}`, e])
+    );
+    const createdEnts: LeaveEntitlement[] = [];
+
+    activeEmps.forEach(emp => {
+      activeTypes.forEach(lt => {
+        const key = `${emp.employeeId}|${lt.id}|${leaveYear}`;
+        const hasByName = leaveEntitlements.some(
+          e => e.employeeId === emp.employeeId && e.leaveYear === leaveYear && e.leaveTypeName.toLowerCase() === lt.name.toLowerCase()
+        );
+        if (!existingEntMap.has(key) && !hasByName) {
+          const ent: LeaveEntitlement = {
+            id: `ENT_${emp.employeeId}_${lt.id}_${leaveYear}`,
+            employeeId: emp.employeeId,
+            employeeName: emp.fullName,
+            employeeEmail: emp.email,
+            departmentId: emp.departmentId,
+            ownerUid: emp.uid || undefined,
+            leaveTypeId: lt.id,
+            leaveTypeName: lt.name,
+            leaveYear,
+            openingBalance: 0,
+            annualEntitlement: lt.annualEntitlement,
+            source: "Policy",
+            recordedBy: currentUser?.email || "system@ethiopianre.com",
+            createdDate: nowStamp,
+            updatedDate: nowStamp,
+          };
+          createdEnts.push(ent);
+        }
+      });
+    });
+
+    const nextEntitlements = [...leaveEntitlements, ...createdEnts];
+    if (createdEnts.length > 0) {
+      setLeaveEntitlements(nextEntitlements);
+      saveState({ leaveEntitlements: nextEntitlements });
+    }
+
+    const recalculated = computeAllEmployeeLeaveBalances({
+      employees,
+      departments,
+      leaveTypes: activeTypes,
+      leaveYear,
+      leaves,
+      leaveEntitlements: nextEntitlements,
+      leaveCarryOvers,
+      leaveAdjustments,
+    });
+    upsertBalancesInState(recalculated);
+
+    const auditEntry = createLeaveAuditEntry(
+      "Reconcile & Recalculate Balances",
+      `FY_${leaveYear}`,
+      `Recalculated ${recalculated.length} leave balance ledger record(s) for ${leaveYear}; seeded ${createdEnts.length} missing entitlement record(s).`
+    );
+    const nextAudit = [auditEntry, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    const syncRes = await commitLeaveLedgerBatch({
+      entitlements: createdEnts,
+      balances: recalculated,
+      auditLog: auditEntry,
+    });
+    return {
+      ok: syncRes.ok,
+      updatedCount: recalculated.length,
+      createdEntitlements: createdEnts.length,
+      error: syncRes.error,
+    };
+  };
+
+  const handleExecuteLeaveCsvImport = async (
+    plan: LeaveCsvImportCommitPlan
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (
+      !isAuthorizedHRLeaveOperator() ||
+      (!hasPermission(currentRolePermissions, "leaves", "create") &&
+        !hasPermission(currentRolePermissions, "leaves", "edit") &&
+        !hasPermission(currentRolePermissions, "leaves", "manage"))
+    ) {
+      return {
+        ok: false,
+        error: "Only Administrators and authorized HR Officers / HR Managers can import leave data.",
+      };
+    }
+
+    const entMap = new Map<string, LeaveEntitlement>(leaveEntitlements.map(e => [e.id, e]));
+    plan.entitlements.forEach(e => entMap.set(e.id, e));
+    const nextEntitlements = Array.from(entMap.values());
+    setLeaveEntitlements(nextEntitlements);
+    saveState({ leaveEntitlements: nextEntitlements });
+
+    const coMap = new Map<string, LeaveCarryOverRecord>(leaveCarryOvers.map(c => [c.id, c]));
+    plan.carryOvers.forEach(c => coMap.set(c.id, c));
+    const nextCarryOvers = Array.from(coMap.values());
+    setLeaveCarryOvers(nextCarryOvers);
+    saveState({ leaveCarryOvers: nextCarryOvers });
+
+    const adjMap = new Map<string, LeaveBalanceAdjustment>(leaveAdjustments.map(a => [a.id, a]));
+    plan.adjustments.forEach(a => adjMap.set(a.id, a));
+    const nextAdjustments = Array.from(adjMap.values());
+    setLeaveAdjustments(nextAdjustments);
+    saveState({ leaveAdjustments: nextAdjustments });
+
+    upsertBalancesInState(plan.recalculatedBalances);
+
+    const nextImportLogs = [plan.importLog, ...leaveImportLogs.filter(l => l.id !== plan.importLog.id)].slice(0, 200);
+    setLeaveImportLogs(nextImportLogs);
+    saveState({ leaveImportLogs: nextImportLogs });
+
+    const nextAudit = [plan.auditLog, ...leaveAuditLogs].slice(0, 500);
+    setLeaveAuditLogs(nextAudit);
+    saveState({ leaveAuditLogs: nextAudit });
+
+    const nextAppLogs = [plan.activityLog, ...logs].slice(0, 500);
+    setLogs(nextAppLogs);
+    saveState({ logs: nextAppLogs });
+
+    const syncRes = await commitLeaveLedgerBatch({
+      entitlements: plan.entitlements,
+      carryOvers: plan.carryOvers,
+      adjustments: plan.adjustments,
+      balances: plan.recalculatedBalances,
+      importLog: plan.importLog,
+      auditLog: plan.auditLog,
+      activityLog: plan.activityLog,
+    });
+
+    return syncRes.ok ? { ok: true } : { ok: false, error: syncRes.error };
   };
 
   // Family Members & Medical Expenses CRUD
@@ -2544,9 +4439,10 @@ export default function App() {
         companyName={config.profile.displayName}
         logoUrl={getCompanyLogoUrl(config)}
         notifications={notifications}
-        showHelpShortcut={!isEmployeeMode}
+        showHelpShortcut={hasPermission(currentRolePermissions, "help", "view")}
         onMarkNotificationRead={handleMarkNotificationRead}
         onOpenNotifications={() => setActiveTab("notifications_personal")}
+        onNavigateToModule={(moduleRoute) => setActiveTab(moduleRoute)}
         onNavigateToProfile={() => setActiveTab("employees_personal_info")}
         onLogout={handleLogout}
         onOpenHelp={() => setActiveTab("help")}
@@ -2594,12 +4490,22 @@ export default function App() {
               <div className="flex items-start gap-2">
                 <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-extrabold">Cloud Synchronization Notice</span>
+                  <span className="font-extrabold">
+                    {firebaseNotice.reasonCategory === "email_verification"
+                      ? "Email Verification Required"
+                      : firebaseNotice.reasonCategory === "ownership"
+                        ? "Unauthorized Record Access"
+                        : firebaseNotice.reasonCategory === "role_permission"
+                          ? "Insufficient Role Permission"
+                          : firebaseNotice.reasonCategory === "rules_deployment"
+                            ? "Firestore Security Rules / Verification Notice"
+                            : "Cloud Synchronization Notice"}
+                  </span>
                   {currentUser.role === "Administrator" && firebaseNotice.path && (
                     <span className="ml-1.5 font-mono text-[11px] text-amber-700">({firebaseNotice.path})</span>
                   )}
                   <p className="text-[11px] font-medium mt-0.5">
-                    {getFirebaseErrorMessage({ code: firebaseNotice.code, message: firebaseNotice.error }, firebaseNotice.error, currentUser.role)}
+                    {firebaseNotice.error || getFirebaseErrorMessage({ code: firebaseNotice.code, message: firebaseNotice.error }, firebaseNotice.error, currentUser.role)}
                   </p>
                 </div>
               </div>
@@ -2661,6 +4567,9 @@ export default function App() {
                   employees={employees}
                   departments={departments}
                   leaves={leaves}
+                  leaveEntitlements={leaveEntitlements}
+                  leaveCarryOvers={leaveCarryOvers}
+                  leaveAdjustments={leaveAdjustments}
                   attendance={attendance}
                   users={users}
                   logs={logs}
@@ -2670,6 +4579,12 @@ export default function App() {
                   payslips={payslips}
                   hrRequests={hrRequests}
                   notifications={notifications}
+                  medicalExpenses={medicalExpenses}
+                  familyMembers={familyMembers}
+                  employeeBenefits={employeeBenefits}
+                  trainingRecords={trainingRecords}
+                  performanceEvaluations={performanceEvaluations}
+                  cloudHydrating={cloudHydrating}
                   companyConfig={config}
                   onNavigate={(tabId) => {
                     if (["profile", "branding", "holidays", "users", "roles"].includes(tabId)) {
@@ -2687,7 +4602,7 @@ export default function App() {
                     setActiveTab(isEmployeeMode ? "attendance_daily" : "attendance");
                   }}
                   onOpenQuickRegisterLeave={() => {
-                    setActiveTab(isEmployeeMode ? "leaves_apply" : "leaves_applications");
+                    setActiveTab(isEmployeeMode ? "leaves_balances" : "leaves_register");
                   }}
                 />
               )}
@@ -2703,6 +4618,7 @@ export default function App() {
                     permissions={currentRolePermissions?.modulePermissions.employees}
                     initialSubTab={effectiveActiveTab.startsWith("employees_") ? effectiveActiveTab.replace("employees_", "") : "personal_info"}
                     requestedEmployeeId={requestedEmployeeId}
+                    cloudHydrating={cloudHydrating}
                     onSubmitHRRequest={handleSubmitHRRequest}
                     onNavigate={setActiveTab}
                     onSubTabChange={(sub) => setActiveTab(`employees_${sub}`)}
@@ -2779,37 +4695,52 @@ export default function App() {
                   <MyLeaveView
                     currentUser={currentUser}
                     employees={employees}
+                    departments={departments}
                     leaves={leaves}
+                    leaveEntitlements={leaveEntitlements}
+                    leaveBalances={leaveBalances}
+                    leaveCarryOvers={leaveCarryOvers}
+                    leaveAdjustments={leaveAdjustments}
                     holidays={holidays}
                     companyConfig={config}
                     permissions={currentRolePermissions?.modulePermissions.leaves}
-                    initialSubTab={effectiveActiveTab.includes("_") ? effectiveActiveTab.substring(effectiveActiveTab.indexOf("_") + 1) : "apply"}
+                    initialSubTab={effectiveActiveTab.includes("_") ? effectiveActiveTab.substring(effectiveActiveTab.indexOf("_") + 1) : "balances"}
                     requestedEmployeeId={requestedEmployeeId}
-                    onUpdateLeaves={handleUpdateLeavesFromESS}
-                    onLogAction={handleLogAction}
+                    cloudHydrating={cloudHydrating}
                     onSubTabChange={(sub) => setActiveTab(`leaves_${sub}`)}
                   />
                 ) : (
                   <LeaveManagement
                     leaves={leaves}
+                    leaveEntitlements={leaveEntitlements}
+                    leaveBalances={leaveBalances}
+                    leaveCarryOvers={leaveCarryOvers}
+                    leaveAdjustments={leaveAdjustments}
+                    leaveAuditLogs={leaveAuditLogs}
+                    leaveImportLogs={leaveImportLogs}
                     employees={employees}
                     departments={departments}
                     holidays={holidays}
                     companyConfig={config}
                     currentUser={currentUser}
-                    initialSubTab={effectiveActiveTab.includes("_") ? effectiveActiveTab.split("_")[1] : "dashboard"}
+                    initialSubTab={effectiveActiveTab.includes("_") ? effectiveActiveTab.substring(effectiveActiveTab.indexOf("_") + 1) : "dashboard"}
                     onSubTabChange={(sub) => setActiveTab(`leaves_${sub}`)}
                     permissions={currentRolePermissions?.modulePermissions.leaves}
                     onAddLeave={handleAddLeave}
                     onUpdateLeave={handleUpdateLeaveRecord}
                     onDeleteLeave={handleDeleteLeaveRecord}
+                    onSaveCarryOver={handleSaveLeaveCarryOver}
+                    onBatchSaveCarryOvers={handleBatchSaveLeaveCarryOvers}
+                    onSaveAdjustment={handleSaveLeaveAdjustment}
+                    onRecalculateBalances={handleRecalculateLeaveBalances}
+                    onExecuteLeaveCsvImport={handleExecuteLeaveCsvImport}
                     onUpdateConfig={handleUpdateConfig}
                     onLogAction={handleLogAction}
                   />
                 )
               )}
 
-              {!isEmployeeMode && (effectiveActiveTab === "medical" || effectiveActiveTab.startsWith("medical_")) && (
+              {(effectiveActiveTab === "medical" || effectiveActiveTab.startsWith("medical_")) && (
                 <MedicalManagement
                   employees={employees}
                   departments={departments}
@@ -2836,14 +4767,17 @@ export default function App() {
                   <MyPayrollView
                     currentUser={currentUser}
                     employees={employees}
+                    departments={departments}
                     payslips={payslips}
                     payrollRecords={payrollRecords}
                     salaryStructures={salaryStructures}
+                    salaryAdjustments={salaryAdjustments}
                     taxConfig={taxConfig!}
                     companyConfig={config}
                     permissions={currentRolePermissions?.modulePermissions.payroll}
                     initialSubTab={effectiveActiveTab.startsWith("payroll_") ? effectiveActiveTab.replace("payroll_", "") : "payslips"}
                     requestedEmployeeId={requestedEmployeeId}
+                    onLogPayslipAccess={handleLogPayslipAccess}
                   />
                 ) : (
                   <PayrollManagement
@@ -2855,6 +4789,7 @@ export default function App() {
                     taxConfig={taxConfig}
                     payrollPeriods={payrollPeriods}
                     salaryStructures={salaryStructures}
+                    salaryAdjustments={salaryAdjustments}
                     payrollRecords={payrollRecords}
                     payslips={payslips}
                     payslipDistributionLogs={payslipDistributionLogs}
@@ -2884,6 +4819,10 @@ export default function App() {
                     onDeletePeriod={handleDeletePayrollPeriod}
                     onDeleteRecord={handleDeletePayrollRecord}
                     onDeletePayslip={handleDeletePayslip}
+                    onSaveSalaryAdjustment={handleSaveSalaryAdjustment}
+                    onReviewSalaryAdjustment={handleReviewSalaryAdjustment}
+                    onRetrySalaryAdjustment={handleRetrySalaryAdjustment}
+                    onRunScheduledSalaryAdjustments={handleRunScheduledSalaryAdjustments}
                     onLogAction={handleLogAction}
                   />
                 )
@@ -2925,6 +4864,8 @@ export default function App() {
                   currentUser={currentUser}
                   initialSubTab={effectiveActiveTab.startsWith("reports_") ? effectiveActiveTab.replace("reports_", "") : "directory"}
                   permissions={currentRolePermissions?.modulePermissions.reports}
+                  rolePermissions={currentRolePermissions}
+                  onLogAction={handleLogAction}
                 />
               )}
 
@@ -2975,6 +4916,7 @@ export default function App() {
                   initialSubTab={effectiveActiveTab.startsWith("notifications_") ? effectiveActiveTab.replace("notifications_", "") : "personal"}
                   onMarkRead={handleMarkNotificationRead}
                   onPublishAnnouncement={!isEmployeeMode ? handlePublishAnnouncement : undefined}
+                  onNavigateToModule={(moduleRoute) => setActiveTab(moduleRoute)}
                 />
               )}
 
@@ -2988,7 +4930,7 @@ export default function App() {
                 />
               )}
 
-              {!isEmployeeMode && effectiveActiveTab === "help" && (
+              {effectiveActiveTab === "help" && (
                 <HelpCenter 
                   onClose={() => setActiveTab(getFirstPermittedTab())}
                   companyName={config.profile.displayName}

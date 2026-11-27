@@ -26,20 +26,18 @@ import {
   listAll,
   getMetadata,
 } from "firebase/storage";
+import firebaseConfig from "../firebase-applet-config.json";
 
-const firebaseConfig = {
-  apiKey: "AIzaSyBJntVr_yYCkDIwN7Ept3N6qYY2Lfz4m-M",
-  authDomain: "hrms-main-2d0ac.firebaseapp.com",
-  projectId: "hrms-main-2d0ac",
-  storageBucket: "hrms-main-2d0ac.firebasestorage.app",
-  messagingSenderId: "700649736414",
-  appId: "1:700649736414:web:4c524018cb0c2131a09a4f"
-};
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_STORAGE_BUCKET = firebaseConfig.storageBucket;
+export const FIREBASE_DATABASE_ID = firebaseConfig.firestoreDatabaseId || "(default)";
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
-export const db = getFirestore(app);
+export const db = firebaseConfig.firestoreDatabaseId
+  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+  : getFirestore(app);
 export const storage = getStorage(app);
 export default app;
 
@@ -70,7 +68,7 @@ export async function verifyFirebaseConnection(): Promise<boolean> {
     const code = error?.code || "";
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes("the client is offline") || code === "unavailable") {
-      console.warn("Firebase connection notice: Client is offline or project hrms-main-2d0ac unreachable.");
+      console.warn(`Firebase connection notice: Client is offline or project ${FIREBASE_PROJECT_ID} unreachable.`);
       return false;
     }
     // Missing test/connection document or unauthenticated pre-login check still confirms backend reachability
@@ -91,9 +89,18 @@ export enum OperationType {
   WRITE = 'write',
 }
 
+export type PermissionDenialReason =
+  | 'unauthenticated'
+  | 'email_verification'
+  | 'ownership'
+  | 'role_permission'
+  | 'rules_deployment'
+  | 'other';
+
 export interface FirestoreErrorInfo {
   error: string;
   code?: string;
+  reasonCategory?: PermissionDenialReason;
   operationType: OperationType;
   path: string | null;
   authInfo: {
@@ -163,17 +170,25 @@ export function getFirebaseErrorMessage(
       return "For your security, please sign out and sign back in before performing this sensitive action.";
 
     // Firestore Database Errors
-    case "permission-denied":
+    case "permission-denied": {
+      const fbUser = auth.currentUser;
+      if (!fbUser) {
+        return "Your authentication session is not active or has expired. Please sign out and sign in again.";
+      }
+      if (!fbUser.emailVerified) {
+        return "Account verification required: your email address is not verified yet. Please verify your email link and sign in again.";
+      }
       if (isAdmin) {
-        return "Permission denied by Firestore Security Rules. Verify account verification status and deployed rules (Code: permission-denied).";
+        return `Permission denied by Firestore Security Rules on your verified Administrator session. Ensure the latest firestore.rules are deployed to project ${FIREBASE_PROJECT_ID} and your user profile is linked (Code: permission-denied).`;
       }
       if (userRole === "Auditor") {
         return "Read-only Auditor access: you do not have permission to create, modify, or delete records.";
       }
       if (userRole === "Employee") {
-        return "Access restricted: you can only view and manage your own linked employee records.";
+        return "Access restricted: you can only view and manage your own linked employee records and approved self-service actions.";
       }
-      return "You do not have permission to perform this action. Please contact your Administrator if access is required.";
+      return `Missing permission: your role (${userRole || "current account"}) is not authorized for this record or action. Verify role permissions with your Administrator.`;
+    }
     case "unauthenticated":
       return "Your session has expired or is unauthenticated. Please sign in again.";
     case "unavailable":
@@ -235,6 +250,12 @@ export function getFirebaseErrorMessage(
   }
 }
 
+let activeFirebaseUserRole: string | undefined;
+
+export function setActiveFirebaseUserRole(role?: string) {
+  activeFirebaseUserRole = role || undefined;
+}
+
 /**
  * Handles Firestore security and execution exceptions by recording structured diagnostics
  * and notifying active UI listeners without silently swallowing permission failures.
@@ -246,19 +267,36 @@ export function handleFirestoreError(
   userRole?: string
 ) {
   const errObj = error as { code?: string; message?: string };
+  const fbUser = auth.currentUser;
+  const effectiveRole = userRole || activeFirebaseUserRole;
+  let reasonCategory: PermissionDenialReason = "other";
+  if (errObj?.code === "unauthenticated" || !fbUser) {
+    reasonCategory = "unauthenticated";
+  } else if (errObj?.code === "permission-denied") {
+    if (!fbUser.emailVerified) {
+      reasonCategory = "email_verification";
+    } else if (effectiveRole === "Employee") {
+      reasonCategory = "ownership";
+    } else if (effectiveRole === "Administrator") {
+      reasonCategory = "rules_deployment";
+    } else {
+      reasonCategory = "role_permission";
+    }
+  }
   const errInfo: FirestoreErrorInfo = {
-    error: getFirebaseErrorMessage(error, "Cloud synchronization encountered an error.", userRole),
+    error: getFirebaseErrorMessage(error, "Cloud synchronization encountered an error.", effectiveRole),
     code: errObj?.code,
+    reasonCategory,
     authInfo: {
-      userId: auth.currentUser?.uid || null,
-      email: auth.currentUser?.email || null,
-      emailVerified: auth.currentUser?.emailVerified || null,
-      isAnonymous: auth.currentUser?.isAnonymous || null,
+      userId: fbUser?.uid || null,
+      email: fbUser?.email || null,
+      emailVerified: fbUser?.emailVerified ?? null,
+      isAnonymous: fbUser?.isAnonymous ?? null,
     },
     operationType,
-    path: userRole === "Administrator" || !userRole ? path : null,
+    path: effectiveRole === "Administrator" || !effectiveRole ? path : null,
   };
-  console.warn("Firestore Operation Notice:", errInfo.code || "error", errInfo.operationType, path || "");
+  console.warn("Firestore Operation Notice:", errInfo.code || "error", reasonCategory, errInfo.operationType, path || "");
   errorNoticeListeners.forEach((listener) => {
     try {
       listener(errInfo);

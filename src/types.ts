@@ -13,12 +13,15 @@ export interface ActionPermissions {
   delete: boolean;
   approve: boolean;
   export: boolean;
+  print: boolean;
+  manage: boolean;
 }
 
 export interface ModulePermission {
   enabled: boolean;
   actions: ActionPermissions;
   submenus: { [submenuId: string]: boolean };
+  submenuActions?: { [submenuId: string]: Partial<ActionPermissions> };
   dataScope?: DataScope;
 }
 
@@ -26,6 +29,7 @@ export interface ModulePermissionOverride {
   enabled?: boolean;
   actions?: Partial<ActionPermissions>;
   submenus?: { [submenuId: string]: boolean };
+  submenuActions?: { [submenuId: string]: Partial<ActionPermissions> };
   dataScope?: DataScope;
 }
 
@@ -34,6 +38,7 @@ export interface RolePermissions {
   roleId: string; // Reference to SystemRole.id
   modulePermissions: { [moduleId: string]: ModulePermission };
   essMigrated?: boolean;
+  essCapabilitiesVersion?: number;
   updatedBy: string;
   updatedAt: string;
 }
@@ -65,6 +70,10 @@ export interface User {
 export type ESSDocumentCategory =
   | "Employment Contract"
   | "Appointment Letter"
+  | "Promotion Letter"
+  | "Transfer Letter"
+  | "Salary Adjustment Letter"
+  | "Confirmation Letter"
   | "Promotion & Transfer Letter"
   | "Other Personal HR Document";
 
@@ -82,8 +91,24 @@ export interface DriveAssociation {
   associatedDate: string;
 }
 
-export type HRRequestType = "profile_update" | "attendance_correction" | "general_hr";
+export type HRRequestType =
+  | "profile_update"
+  | "attendance_correction"
+  | "letter_request"
+  | "medical_reimbursement"
+  | "training_request"
+  | "general_hr";
 export type HRRequestStatus = "Pending" | "Approved" | "Rejected" | "Cancelled";
+
+export interface HRRequestApprovalStep {
+  action: string;
+  actor: string;
+  actorName?: string;
+  actorRole?: string;
+  timestamp: string;
+  status: HRRequestStatus | string;
+  comments?: string;
+}
 
 export interface HRRequest {
   id: string;
@@ -107,12 +132,38 @@ export interface HRRequest {
     requestedCheckIn?: string;
     requestedCheckOut?: string;
   };
+  letterRequest?: {
+    letterType: string;
+    purpose?: string;
+    addressedTo?: string;
+  };
+  medicalReimbursement?: {
+    beneficiaryType: "Employee" | "Family Member";
+    familyMemberId?: string;
+    beneficiaryName?: string;
+    relationship?: "Self" | RelationshipType;
+    medicalService: string;
+    facilityName: string;
+    expenseDate: string;
+    invoiceNumber: string;
+    amountETB: number;
+    supportingDocumentUrl?: string;
+  };
+  trainingRequest?: {
+    courseTitle: string;
+    provider?: string;
+    preferredDate?: string;
+    estimatedCostETB?: number;
+    trainingMode?: "In-Person" | "Online" | "Hybrid" | "Certification";
+    justification?: string;
+  };
   status: HRRequestStatus;
   submittedDate: string;
   updatedDate: string;
   reviewedBy?: string;
   reviewedDate?: string;
   reviewComments?: string;
+  approvalHistory?: HRRequestApprovalStep[];
 }
 
 export type NotificationCategory = "personal" | "announcement";
@@ -145,6 +196,34 @@ export interface Department {
   updatedDate: string;
 }
 
+export interface EducationRecord {
+  id: string;
+  qualification: string;
+  fieldOfStudy: string;
+  institution: string;
+  graduationYear: string;
+  gradeOrHonors?: string;
+}
+
+export interface EmergencyContact {
+  id: string;
+  fullName: string;
+  relationship: string;
+  phoneNumber: string;
+  altPhoneNumber?: string;
+  address?: string;
+  isPrimary?: boolean;
+}
+
+export interface EmploymentHistoryItem {
+  id: string;
+  title: string;
+  departmentOrOrganization: string;
+  startDate: string;
+  endDate?: string;
+  remarks?: string;
+}
+
 export interface Employee {
   employeeId: string; // Unique
   firstName: string;
@@ -163,6 +242,18 @@ export interface Employee {
   hireDate: string; // YYYY-MM-DD
   status: EmploymentStatus;
   category?: string;
+  photoUrl?: string;
+  reportingManager?: string;
+  reportingManagerId?: string;
+  education?: EducationRecord[];
+  emergencyContacts?: EmergencyContact[];
+  employmentHistory?: EmploymentHistoryItem[];
+  uid?: string | null;
+  emailLower?: string;
+  accountStatus?: AccountStatus;
+  role?: UserRole;
+  accountLinkedAt?: string;
+  accountLinkedBy?: string;
   createdDate: string;
   createdBy: string;
   updatedDate: string;
@@ -175,11 +266,13 @@ export interface Employee {
 export interface AttendanceRecord {
   id: string;
   employeeId: string; // references Employee.employeeId
+  employeeEmail?: string;
   date: string; // YYYY-MM-DD
   checkInTime: string; // HH:MM
   checkOutTime: string; // HH:MM
   status: AttendanceStatus;
   workingHours: number;
+  overtimeHours?: number;
   lateStatus: "Yes" | "No";
   remarks: string;
   recordedBy: string; // Name/Email of HR Officer/Admin
@@ -190,17 +283,34 @@ export interface AttendanceRecord {
   deletedBy?: string;
 }
 
+export type LeaveApprovalStatus = "Pending" | "Approved" | "Rejected";
+
 export interface LeaveRecord {
   id: string;
+  leaveRefNo?: string;
   employeeId: string; // references Employee.employeeId
+  employeeName?: string;
+  employeeEmail?: string;
+  departmentId?: string;
+  departmentName?: string;
+  ownerUid?: string;
   leaveType: string;
+  leaveYear?: string; // e.g. "2026"
   startDate: string; // YYYY-MM-DD
   endDate: string; // YYYY-MM-DD
   daysCount: number;
   isHalfDay?: boolean;
   halfDayPeriod?: "Morning" | "Afternoon";
+  manualDaysOverride?: boolean;
+  daysOverrideReason?: string;
+  daysOverrideApprovedBy?: string;
   reason: string;
   status: LeaveStatus;
+  approvalStatus?: LeaveApprovalStatus;
+  approvalReference?: string;
+  approvedBy?: string;
+  approvedDate?: string;
+  rejectionReason?: string;
   remarks: string;
   supportingDocumentUrl?: string;
   recordedBy: string;
@@ -239,36 +349,164 @@ export interface LeaveYearConfig {
   processedBy?: string;
 }
 
+export type OpeningBalanceInterpretation = "excludes_carry_over" | "includes_carry_over";
+
+export interface LeaveEntitlement {
+  id: string;
+  employeeId: string;
+  employeeName?: string;
+  employeeEmail?: string;
+  departmentId?: string;
+  ownerUid?: string;
+  leaveTypeId: string;
+  leaveTypeName: string;
+  leaveYear: string;
+  openingBalance: number;
+  annualEntitlement: number;
+  openingIncludesCarryOver?: boolean;
+  importedLeaveTaken?: number;
+  importedAdditionalCredits?: number;
+  importedLeaveAdjustments?: number;
+  importedRemainingBalance?: number;
+  approvalReference?: string;
+  remarks?: string;
+  importBatchId?: string;
+  source?: "Policy" | "Manual" | "CSV Import";
+  recordedBy?: string;
+  createdDate?: string;
+  updatedDate: string;
+}
+
 export interface EmployeeLeaveBalance {
   id: string;
   employeeId: string;
+  employeeName?: string;
+  employeeEmail?: string;
+  departmentId?: string;
+  departmentName?: string;
+  ownerUid?: string;
   leaveTypeId: string;
   leaveTypeName: string;
   leaveYear: string; // e.g. "2026"
   openingBalance: number;
+  openingIncludesCarryOver?: boolean;
   annualEntitlement: number;
   carriedForwardBalance: number;
+  additionalCredits?: number;
+  totalAvailableLeave?: number;
   leaveUtilized: number;
+  leaveAdjustments?: number;
   expiredLeave: number;
   remainingBalance: number;
+  sourceLeaveYear?: string;
   expirationDate?: string;
+  carryOverRemaining?: number;
   upcomingExpiringDays?: number;
+  importBatchId?: string;
   lastUpdated: string;
 }
+
+export type LeaveAdjustmentType =
+  | "Credit"
+  | "Debit"
+  | "Correction"
+  | "Carry-Over"
+  | "Expiry / Forfeiture"
+  | "Manual Adjustment"
+  | "Year-End Carry Forward"
+  | "Expiration"
+  | "System Reset";
 
 export interface LeaveBalanceAdjustment {
   id: string;
   employeeId: string;
+  employeeName?: string;
+  employeeEmail?: string;
+  ownerUid?: string;
   leaveTypeId: string;
   leaveTypeName: string;
   leaveYear: string;
-  adjustmentType: "Manual Adjustment" | "Year-End Carry Forward" | "Expiration" | "System Reset";
-  amount: number; // positive or negative
+  adjustmentType: LeaveAdjustmentType;
+  amount: number; // positive or negative depending on type
   previousRemaining: number;
   newRemaining: number;
   reason: string;
+  referenceDocument?: string;
+  importBatchId?: string;
   performedBy: string;
+  recordedBy?: string;
+  dateRecorded?: string;
   timestamp: string;
+}
+
+export interface LeaveCarryOverRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail?: string;
+  departmentId?: string;
+  departmentName?: string;
+  ownerUid?: string;
+  leaveTypeId: string;
+  leaveTypeName: string;
+  sourceLeaveYear: string;
+  destinationLeaveYear: string;
+  unusedPreviousBalance: number;
+  maxPolicyLimit: number;
+  carryOverAmount: number;
+  expiredAmount: number;
+  expirationDate?: string;
+  approvalReference?: string;
+  importBatchId?: string;
+  status: "Approved" | "Expired" | "Cancelled";
+  recordedDate: string;
+  recordedBy: string;
+  remarks?: string;
+}
+
+export type LeaveReconciliationIssueType =
+  | "NEGATIVE_BALANCE"
+  | "DUPLICATE_OR_OVERLAPPING_LEAVE"
+  | "MISSING_ENTITLEMENT"
+  | "INVALID_CARRY_OVER"
+  | "EXCEEDS_AVAILABLE_BALANCE"
+  | "INVALID_DATES"
+  | "SNAPSHOT_MISMATCH";
+
+export interface LeaveReconciliationIssue {
+  id: string;
+  severity: "High" | "Medium" | "Low";
+  issueType: LeaveReconciliationIssueType;
+  employeeId: string;
+  employeeName: string;
+  departmentName?: string;
+  leaveTypeName: string;
+  leaveYear: string;
+  recordId?: string;
+  description: string;
+  expectedValue?: string | number;
+  actualValue?: string | number;
+}
+
+export interface LeaveImportLog {
+  id: string;
+  importBatchId: string;
+  filename: string;
+  importedBy: string;
+  importedDate: string;
+  openingBalanceInterpretation: OpeningBalanceInterpretation;
+  totalRecords: number;
+  validRecords: number;
+  invalidRecords: number;
+  duplicateRecords: number;
+  existingRecords: number;
+  successfulRecords: number;
+  updatedRecords: number;
+  skippedRecords: number;
+  failedRecords: number;
+  yearsCovered: string[];
+  status: "Completed" | "Completed with Skips" | "Failed";
+  remarks?: string;
 }
 
 export interface YearEndProcessingRecord {
@@ -379,6 +617,28 @@ export interface EmailTemplate {
   updatedAt: string;
 }
 
+export interface InsurancePlanPolicy {
+  id: string;
+  name: string;
+  provider: string;
+  coverageAmountETB: number;
+  description: string;
+  eligibility: string;
+}
+
+export interface WelfareBenefitPolicy {
+  id: string;
+  name: string;
+  category: string;
+  entitlement: string;
+  description: string;
+}
+
+export interface BenefitsPolicyConfig {
+  insurancePlans: InsurancePlanPolicy[];
+  welfareBenefits: WelfareBenefitPolicy[];
+}
+
 export interface CompanyConfig {
   profile: CompanyProfile;
   branding: BrandingConfig;
@@ -386,6 +646,7 @@ export interface CompanyConfig {
   leaveTypesConfig?: LeaveTypeConfig[];
   leaveYearConfig?: LeaveYearConfig;
   medicalPolicyConfig?: MedicalPolicyConfig;
+  benefitsPolicyConfig?: BenefitsPolicyConfig;
   emailSettings?: EmailSettingsConfig;
   emailTemplates?: EmailTemplate[];
 }
@@ -395,6 +656,7 @@ export type RelationshipType = "Spouse" | "Child" | "Parent" | "Dependent" | "Ot
 export interface FamilyMember {
   id: string;
   employeeId: string; // references Employee.employeeId
+  employeeEmail?: string;
   fullName: string;
   relationship: RelationshipType;
   gender: "Male" | "Female";
@@ -406,9 +668,12 @@ export interface FamilyMember {
   updatedDate: string;
 }
 
+export type MedicalClaimStatus = "Pending" | "Approved" | "Paid" | "Rejected";
+
 export interface MedicalExpense {
   id: string;
   employeeId: string; // references Employee.employeeId
+  employeeEmail?: string;
   employeeName: string;
   beneficiaryType: "Employee" | "Family Member";
   familyMemberId?: string; // references FamilyMember.id if Family Member
@@ -420,6 +685,10 @@ export interface MedicalExpense {
   invoiceNumber: string;
   amountETB: number;
   supportingDocumentUrl?: string;
+  status?: MedicalClaimStatus;
+  hrRequestId?: string;
+  reviewedBy?: string;
+  reviewedDate?: string;
   remarks?: string;
   recordedBy: string;
   createdDate: string;
@@ -514,6 +783,112 @@ export interface SalaryRevision {
   reason: string;
   updatedBy: string;
   updatedDate: string;
+  adjustmentRequestId?: string;
+  adjustmentType?: SalaryAdjustmentType;
+  previousBasicSalary?: number;
+  newBasicSalary?: number;
+  salaryDifference?: number;
+  percentageChange?: number | null;
+  approvedBy?: string;
+  approvalDate?: string;
+  processingDate?: string;
+  appliedBy?: string;
+  status?: "Applied" | "Manual Update";
+}
+
+export type SalaryAdjustmentType =
+  | "Annual Increment"
+  | "Promotion Adjustment"
+  | "Market Adjustment"
+  | "Allowance Revision"
+  | "Merit Increase"
+  | "Correction"
+  | "Other";
+
+export type SalaryAdjustmentStatus =
+  | "Draft"
+  | "Submitted"
+  | "Pending Approval"
+  | "Approved"
+  | "Rejected"
+  | "Cancelled";
+
+export type SalaryAdjustmentApplicationStatus =
+  | "Not Applicable"
+  | "Scheduled"
+  | "Applied"
+  | "Failed";
+
+export interface SalaryAdjustmentApprovalStep {
+  action: string;
+  actor: string;
+  actorName?: string;
+  actorRole?: string;
+  timestamp: string;
+  status: string;
+  comments?: string;
+}
+
+export interface SalaryAdjustmentDocument {
+  id: string;
+  fileName: string;
+  fileUrl: string;
+  storagePath?: string;
+  uploadedBy: string;
+  uploadedDate: string;
+}
+
+export interface SalaryAdjustmentRequest {
+  id: string;
+  requestRefNo: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail?: string;
+  departmentId: string;
+  departmentName: string;
+  position: string;
+  adjustmentType: SalaryAdjustmentType;
+  currentBasicSalary: number;
+  proposedBasicSalary: number;
+  salaryDifference: number;
+  percentageChange: number | null;
+  effectiveDate: string; // YYYY-MM-DD
+  reason: string;
+  status: SalaryAdjustmentStatus;
+  applicationStatus: SalaryAdjustmentApplicationStatus;
+  requestedBy: string;
+  requestedByName: string;
+  requestedByUid?: string;
+  requestedDate: string;
+  submittedDate?: string;
+  approvedBy?: string;
+  approvedByName?: string;
+  approvedByUid?: string;
+  approvalDate?: string;
+  approvalComments?: string;
+  rejectedBy?: string;
+  rejectedByName?: string;
+  rejectedDate?: string;
+  rejectionReason?: string;
+  appliedDate?: string;
+  salaryRevisionId?: string;
+  notificationId?: string;
+  processingError?: string | null;
+  supportingDocuments?: SalaryAdjustmentDocument[];
+  approvalHistory?: SalaryAdjustmentApprovalStep[];
+  updatedBy: string;
+  updatedDate: string;
+}
+
+export interface PayslipAccessLog {
+  id: string;
+  employeeId: string;
+  userId: string;
+  userEmail: string;
+  action: "View Payslip" | "Download Payslip" | "Print Payslip" | "View Approved Salary Record";
+  referenceId: string;
+  referenceLabel: string;
+  timestamp: string;
 }
 
 export interface EmployeeSalaryStructure {
@@ -648,5 +1023,85 @@ export interface PayrollSettings {
   currency: string;
   autoEmailPayslipsOnApproval: boolean;
   updatedBy: string;
+  updatedDate: string;
+}
+
+// ==========================================
+// TRAINING, PERFORMANCE & EMPLOYEE BENEFITS
+// ==========================================
+
+export type TrainingStatus = "Scheduled" | "In Progress" | "Completed" | "Cancelled";
+
+export interface TrainingRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail?: string;
+  ownerUid?: string;
+  courseTitle: string;
+  provider: string;
+  category: "Technical" | "Leadership" | "Compliance" | "Reinsurance" | "Professional Certification" | "Other";
+  mode: "In-Person" | "Online" | "Hybrid" | "Certification";
+  startDate: string;
+  endDate: string;
+  durationHours: number;
+  status: TrainingStatus;
+  certificateTitle?: string;
+  certificateNumber?: string;
+  certificateUrl?: string;
+  certificateIssuedDate?: string;
+  certificateExpiryDate?: string;
+  hrRequestId?: string;
+  remarks?: string;
+  recordedBy: string;
+  createdDate: string;
+  updatedDate: string;
+}
+
+export interface PerformanceEvaluation {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail?: string;
+  ownerUid?: string;
+  reviewPeriod: string; // e.g. "FY 2025/2026 Mid-Year"
+  evaluationDate: string;
+  reviewerName: string;
+  reviewerRole?: string;
+  overallScore: number; // out of 5 or 100
+  maxScore: number; // e.g. 5 or 100
+  ratingLabel: "Outstanding" | "Exceeds Expectations" | "Meets Expectations" | "Needs Improvement" | "Unsatisfactory";
+  keyStrengths: string;
+  areasForImprovement?: string;
+  developmentPlanTitle?: string;
+  developmentGoals?: string[];
+  developmentTargetDate?: string;
+  developmentStatus?: "Not Started" | "In Progress" | "Completed";
+  employeeComments?: string;
+  status: "Draft" | "Published" | "Acknowledged";
+  recordedBy: string;
+  createdDate: string;
+  updatedDate: string;
+}
+
+export interface EmployeeBenefit {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail?: string;
+  ownerUid?: string;
+  benefitCategory: "Insurance" | "Medical" | "Welfare" | "Allowance" | "Other";
+  benefitName: string;
+  provider?: string;
+  policyNumber?: string;
+  coverageTier?: string;
+  coverageAmountETB?: number;
+  entitlementSummary: string;
+  effectiveDate: string;
+  expiryDate?: string;
+  status: "Active" | "Pending" | "Expired" | "Inactive";
+  remarks?: string;
+  recordedBy: string;
+  createdDate: string;
   updatedDate: string;
 }

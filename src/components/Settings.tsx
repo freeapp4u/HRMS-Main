@@ -69,6 +69,7 @@ export default function Settings({
   const canExport = permissions
     ? permissions.actions.export
     : currentUser?.role === "Administrator" || currentUser?.role === "Auditor" || currentUser?.role === "HR Officer";
+  const canPrint = permissions ? permissions.actions.print : canExport;
 
   const allowedSubTabs = [
     { id: "profile", label: "Company Profile", icon: Building },
@@ -792,14 +793,14 @@ export default function Settings({
                     type="color"
                     value={primaryColor}
                     onChange={(e) => setPrimaryColor(e.target.value)}
-                    disabled={currentUser?.role === "Auditor"}
+                    disabled={!canEdit}
                     className="h-9 w-12 border rounded-md cursor-pointer shrink-0 disabled:opacity-50"
                   />
                   <input
                     type="text"
                     value={primaryColor}
                     onChange={(e) => setPrimaryColor(e.target.value)}
-                    readOnly={currentUser?.role === "Auditor"}
+                    readOnly={!canEdit}
                     className="w-full px-3 py-2 border rounded-lg text-xs font-mono font-bold read-only:bg-slate-50"
                   />
                 </div>
@@ -816,14 +817,14 @@ export default function Settings({
                     type="color"
                     value={secondaryColor}
                     onChange={(e) => setSecondaryColor(e.target.value)}
-                    disabled={currentUser?.role === "Auditor"}
+                    disabled={!canEdit}
                     className="h-9 w-12 border rounded-md cursor-pointer shrink-0 disabled:opacity-50"
                   />
                   <input
                     type="text"
                     value={secondaryColor}
                     onChange={(e) => setSecondaryColor(e.target.value)}
-                    readOnly={currentUser?.role === "Auditor"}
+                    readOnly={!canEdit}
                     className="w-full px-3 py-2 border rounded-lg text-xs font-mono font-bold read-only:bg-slate-50"
                   />
                 </div>
@@ -840,14 +841,14 @@ export default function Settings({
                     type="color"
                     value={accentColor}
                     onChange={(e) => setAccentColor(e.target.value)}
-                    disabled={currentUser?.role === "Auditor"}
+                    disabled={!canEdit}
                     className="h-9 w-12 border rounded-md cursor-pointer shrink-0 disabled:opacity-50"
                   />
                   <input
                     type="text"
                     value={accentColor}
                     onChange={(e) => setAccentColor(e.target.value)}
-                    readOnly={currentUser?.role === "Auditor"}
+                    readOnly={!canEdit}
                     className="w-full px-3 py-2 border rounded-lg text-xs font-mono font-bold read-only:bg-slate-50"
                   />
                 </div>
@@ -909,20 +910,24 @@ export default function Settings({
                 <h3 className="font-extrabold text-slate-800 text-base">Public Holidays</h3>
                 <p className="text-xs text-slate-500 mt-1">Add legal public holidays. The leave management module automatically references this list to exclude these dates from booked leave totals.</p>
               </div>
-              {canExport && (
+              {(canPrint || canExport) && (
                 <div className="flex flex-wrap items-center gap-2">
-                  <ReportPrintButton
-                    printData={buildHolidaysReportPayload}
-                    companyConfig={config}
-                    orientation="portrait"
-                    label="Print"
-                  />
-                  <ReportPDFExportButton
-                    reportData={buildHolidaysReportPayload}
-                    companyConfig={config}
-                    orientation="portrait"
-                    label="Export PDF"
-                  />
+                  {canPrint && (
+                    <ReportPrintButton
+                      printData={buildHolidaysReportPayload}
+                      companyConfig={config}
+                      orientation="portrait"
+                      label="Print"
+                    />
+                  )}
+                  {canExport && (
+                    <ReportPDFExportButton
+                      reportData={buildHolidaysReportPayload}
+                      companyConfig={config}
+                      orientation="portrait"
+                      label="Export PDF"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -1065,19 +1070,19 @@ export default function Settings({
                 <p className="text-xs text-slate-500 mt-1">Manage personnel authorized to operate this portal (Admins and HR Officers).</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {canPrint && (
+                  <ReportPrintButton
+                    printData={buildUserDirectoryPayload}
+                    companyConfig={config}
+                    label="Print"
+                  />
+                )}
                 {canExport && (
-                  <>
-                    <ReportPrintButton
-                      printData={buildUserDirectoryPayload}
-                      companyConfig={config}
-                      label="Print"
-                    />
-                    <ReportPDFExportButton
-                      reportData={buildUserDirectoryPayload}
-                      companyConfig={config}
-                      label="Export PDF"
-                    />
-                  </>
+                  <ReportPDFExportButton
+                    reportData={buildUserDirectoryPayload}
+                    companyConfig={config}
+                    label="Export PDF"
+                  />
                 )}
                 {canCreate && (
                   <button
@@ -1116,6 +1121,7 @@ export default function Settings({
                         <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
                           u.role === "Administrator" ? "bg-primary-custom text-white" :
                           u.role === "Auditor" ? "bg-amber-100 text-amber-800 border border-amber-200" :
+                          u.role === "Accountant" ? "bg-emerald-50 text-emerald-700 border border-emerald-200" :
                           "bg-slate-100 text-slate-700"
                         }`}>
                           {u.role}
@@ -1240,6 +1246,7 @@ export default function Settings({
           canEdit={canEdit}
           canDelete={canDelete}
           canExport={canExport}
+          canPrint={canPrint}
           onUpdateRoles={onUpdateRoles}
           onUpdateRolePermissions={onUpdateRolePermissions}
           onLogAction={onLogAction}
@@ -1476,7 +1483,7 @@ export default function Settings({
         );
         const isEmpTarget = overrideUser.role === "Employee";
         const editableModules = APP_MODULES.filter((m) =>
-          isEmpTarget ? !EMPLOYEE_BLOCKED_ADMIN_MODULES.has(m.id) && m.id !== "medical" && m.id !== "help" : true
+          isEmpTarget ? !EMPLOYEE_BLOCKED_ADMIN_MODULES.has(m.id) : true
         );
 
         const toggleModuleOverride = (moduleId: string, currentVal: boolean) => {
@@ -1560,15 +1567,19 @@ export default function Settings({
                   </div>
                 )}
 
-                <div className="border rounded-lg overflow-hidden">
-                  <table className="w-full text-left border-collapse text-xs">
+                <div className="border rounded-lg overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs min-w-[680px]">
                     <thead>
                       <tr className="bg-slate-50 border-b text-[10px] font-black uppercase text-slate-500">
                         <th className="px-4 py-2.5">Module / Submenu</th>
                         <th className="px-2 py-2.5 text-center">View</th>
                         <th className="px-2 py-2.5 text-center">Create</th>
                         <th className="px-2 py-2.5 text-center">Edit</th>
+                        <th className="px-2 py-2.5 text-center">Delete</th>
+                        <th className="px-2 py-2.5 text-center">Approve</th>
                         <th className="px-2 py-2.5 text-center">Export</th>
+                        <th className="px-2 py-2.5 text-center">Print</th>
+                        <th className="px-2 py-2.5 text-center">Manage</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1577,6 +1588,16 @@ export default function Settings({
                         if (!effMod) return null;
                         const label = getModuleLabelForRole(mod, overrideUser.role);
                         const subs = getModuleSubmenusForRole(mod, overrideUser.role);
+                        const overrideActions: (keyof ActionPermissions)[] = [
+                          "view",
+                          "create",
+                          "edit",
+                          "delete",
+                          "approve",
+                          "export",
+                          "print",
+                          "manage"
+                        ];
                         return (
                           <React.Fragment key={mod.id}>
                             <tr className={effMod.enabled ? "bg-white" : "bg-slate-50/70"}>
@@ -1591,21 +1612,24 @@ export default function Settings({
                                   <span>{label}</span>
                                 </label>
                               </td>
-                              {(["view", "create", "edit", "export"] as (keyof ActionPermissions)[]).map((act) => {
+                              {overrideActions.map((act) => {
                                 const clampedOut =
                                   isEmpTarget &&
-                                  ((mod.id === "employees" && (act === "create" || act === "edit")) ||
-                                    (mod.id === "attendance" && (act === "create" || act === "edit")) ||
-                                    (mod.id === "payroll" && (act === "create" || act === "edit")) ||
-                                    (mod.id === "documents" && (act === "create" || act === "edit")) ||
-                                    (mod.id === "notifications" && act === "create"));
+                                  ((mod.id === "employees" && (act === "create" || act === "edit" || act === "delete" || act === "manage")) ||
+                                    (mod.id === "attendance" && (act === "create" || act === "edit" || act === "delete" || act === "approve" || act === "manage")) ||
+                                    (mod.id === "payroll" && (act === "create" || act === "edit" || act === "delete" || act === "approve" || act === "manage")) ||
+                                    (mod.id === "medical" && act !== "view") ||
+                                    (mod.id === "help" && act !== "view") ||
+                                    (mod.id === "documents" && (act === "create" || act === "edit" || act === "delete" || act === "manage")) ||
+                                    (mod.id === "notifications" && (act === "create" || act === "manage")) ||
+                                    act === "manage");
                                 return (
                                   <td key={act} className="px-2 py-2.5 text-center">
                                     <input
                                       type="checkbox"
-                                      checked={effMod.actions[act]}
+                                      checked={Boolean(effMod.actions[act])}
                                       disabled={!effMod.enabled || clampedOut}
-                                      onChange={() => toggleActionOverride(mod.id, act, effMod.actions[act])}
+                                      onChange={() => toggleActionOverride(mod.id, act, Boolean(effMod.actions[act]))}
                                       className="h-3.5 w-3.5 rounded text-primary-custom disabled:opacity-30"
                                     />
                                   </td>
@@ -1614,7 +1638,7 @@ export default function Settings({
                             </tr>
                             {effMod.enabled && subs.length > 0 && (
                               <tr className="bg-slate-50/40">
-                                <td colSpan={5} className="px-8 py-2">
+                                <td colSpan={9} className="px-8 py-2">
                                   <div className="flex flex-wrap gap-3">
                                     {subs.map((sub) => (
                                       <label key={sub.id} className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 font-medium cursor-pointer">
@@ -1687,7 +1711,7 @@ export default function Settings({
 }
 
 // Subtab Role Matrix Integration
-function RoleMatrixView({ activeSubTab, roles, rolePermissions, users, currentUser, companyConfig, canCreate, canEdit, canDelete, canExport, onUpdateRoles, onUpdateRolePermissions, onLogAction }: any) {
+function RoleMatrixView({ activeSubTab, roles, rolePermissions, users, currentUser, companyConfig, canCreate, canEdit, canDelete, canExport, canPrint, onUpdateRoles, onUpdateRolePermissions, onLogAction }: any) {
   if (activeSubTab !== "roles") return null;
   return (
     <RoleMatrix 
@@ -1700,6 +1724,7 @@ function RoleMatrixView({ activeSubTab, roles, rolePermissions, users, currentUs
       canEdit={canEdit}
       canDelete={canDelete}
       canExport={canExport}
+      canPrint={canPrint}
       onUpdateRoles={onUpdateRoles}
       onUpdateRolePermissions={onUpdateRolePermissions}
       onLogAction={onLogAction}

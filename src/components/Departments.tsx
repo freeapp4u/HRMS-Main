@@ -36,6 +36,7 @@ export default function Departments({
   const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor";
   const canDelete = permissions ? permissions.actions.delete : currentUser?.role !== "Auditor";
   const canExport = permissions ? permissions.actions.export : true;
+  const canPrint = permissions ? permissions.actions.print : canExport;
   const isDeptHead = currentUser?.role === "Department Head";
   const managedDeptIds = isDeptHead ? getDepartmentHeadManagedDeptIds(currentUser, departments, employees) : [];
 
@@ -313,19 +314,19 @@ export default function Departments({
           <p className="text-xs text-slate-500 mt-1">Configure physical &amp; operational organizational units.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {canPrint && (
+            <ReportPrintButton
+              printData={buildDepartmentReportPayload}
+              companyConfig={companyConfig}
+              id="btn-print-departments"
+            />
+          )}
           {canExport && (
-            <>
-              <ReportPrintButton
-                printData={buildDepartmentReportPayload}
-                companyConfig={companyConfig}
-                id="btn-print-departments"
-              />
-              <ReportPDFExportButton
-                reportData={buildDepartmentReportPayload}
-                companyConfig={companyConfig}
-                id="btn-pdf-departments"
-              />
-            </>
+            <ReportPDFExportButton
+              reportData={buildDepartmentReportPayload}
+              companyConfig={companyConfig}
+              id="btn-pdf-departments"
+            />
           )}
           {canCreate && (
             <button

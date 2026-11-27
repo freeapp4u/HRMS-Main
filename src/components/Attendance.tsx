@@ -41,6 +41,7 @@ export default function Attendance({
   const canEdit = permissions ? permissions.actions.edit : currentUser?.role !== "Auditor";
   const canDelete = permissions ? permissions.actions.delete : currentUser?.role !== "Auditor";
   const canExport = permissions ? permissions.actions.export : true;
+  const canPrint = permissions ? permissions.actions.print : canExport;
 
   const isEmployeeRole = currentUser?.role === "Employee";
   const isDeptHead = currentUser?.role === "Department Head";
@@ -412,13 +413,15 @@ export default function Attendance({
           <p className="text-xs text-slate-500 mt-1">Directly log or correct daily presence, lates, and absences.</p>
         </div>
         <div className="flex items-center gap-2 w-full sm:w-auto">
+          {canPrint && (
+            <ReportPrintButton
+              printData={buildAttendanceReportPayload}
+              companyConfig={companyConfig}
+              id="btn-print-attendance"
+            />
+          )}
           {canExport && (
             <>
-              <ReportPrintButton
-                printData={buildAttendanceReportPayload}
-                companyConfig={companyConfig}
-                id="btn-print-attendance"
-              />
               <ReportPDFExportButton
                 reportData={buildAttendanceReportPayload}
                 companyConfig={companyConfig}

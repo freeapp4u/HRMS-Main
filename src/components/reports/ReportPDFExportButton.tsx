@@ -13,6 +13,7 @@ export interface ReportPDFExportButtonProps {
   className?: string;
   disabled?: boolean;
   id?: string;
+  onExport?: () => void;
   onError?: (message: string) => void;
 }
 
@@ -25,6 +26,7 @@ export default function ReportPDFExportButton({
   className,
   disabled = false,
   id,
+  onExport,
   onError,
 }: ReportPDFExportButtonProps) {
   const [isExporting, setIsExporting] = useState(false);
@@ -43,6 +45,7 @@ export default function ReportPDFExportButton({
         companyConfig,
         fileName
       );
+      onExport?.();
     } catch (err: any) {
       const msg = err?.message || "Failed to generate PDF report. Please verify logo and report data.";
       if (onError) {

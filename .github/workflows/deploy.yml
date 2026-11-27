@@ -1,3 +1,4 @@
+
 name: Deploy HRMS to GitHub Pages
 
 on:
@@ -36,34 +37,18 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
-        run: |
-          if [ -f bun.lock ] || [ -f bun.lockb ]; then
-            bun install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          elif [ -f pnpm-lock.yaml ]; then
-            corepack enable
-            pnpm install --frozen-lockfile
-          elif [ -f yarn.lock ]; then
-            corepack enable
-            yarn install --frozen-lockfile
-          else
-            npm install
-          fi
+        run: bun install --frozen-lockfile
 
       - name: Build application
-        run: |
-          if [ -f bun.lock ] || [ -f bun.lockb ]; then
-            bun run build
-          else
-            npm run build
-          fi
+        run: bun run build
+        env:
+          GITHUB_ACTIONS: 'true'
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
       - name: Upload build output
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: ./dist
 

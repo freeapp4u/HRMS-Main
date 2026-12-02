@@ -267,6 +267,7 @@ export interface AttendanceRecord {
   id: string;
   employeeId: string; // references Employee.employeeId
   employeeEmail?: string;
+  ownerUid?: string;
   date: string; // YYYY-MM-DD
   checkInTime: string; // HH:MM
   checkOutTime: string; // HH:MM
@@ -657,6 +658,7 @@ export interface FamilyMember {
   id: string;
   employeeId: string; // references Employee.employeeId
   employeeEmail?: string;
+  ownerUid?: string;
   fullName: string;
   relationship: RelationshipType;
   gender: "Male" | "Female";
@@ -674,6 +676,7 @@ export interface MedicalExpense {
   id: string;
   employeeId: string; // references Employee.employeeId
   employeeEmail?: string;
+  ownerUid?: string;
   employeeName: string;
   beneficiaryType: "Employee" | "Family Member";
   familyMemberId?: string; // references FamilyMember.id if Family Member

@@ -86,16 +86,8 @@ export default function DocumentVault({
   const [confirmDeleteFile, setConfirmDeleteFile] = useState<StorageDocumentItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  // Associations States (sync with App.tsx prop if provided)
-  const [localAssociations, setLocalAssociations] = useState<DriveAssociation[]>(() => {
-    if (driveAssociations) return driveAssociations;
-    try {
-      const saved = localStorage.getItem("drive_associations");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Associations States (Firestore-backed via App.tsx driveAssociations prop)
+  const [localAssociations, setLocalAssociations] = useState<DriveAssociation[]>(() => driveAssociations || []);
   const associations = driveAssociations ?? localAssociations;
 
   const [associatingFile, setAssociatingFile] = useState<StorageDocumentItem | null>(null);
@@ -132,11 +124,6 @@ export default function DocumentVault({
     setLocalAssociations(newAssocs);
     if (onUpdateDriveAssociations) {
       onUpdateDriveAssociations(newAssocs);
-    }
-    try {
-      localStorage.setItem("drive_associations", JSON.stringify(newAssocs));
-    } catch {
-      // Ignore quota errors
     }
   };
 
@@ -300,6 +287,20 @@ export default function DocumentVault({
     : storageFiles.filter(
         (item) => !searchQuery.trim() || item.name.toLowerCase().includes(searchQuery.trim().toLowerCase())
       );
+
+  if (isEmployee) {
+    return (
+      <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 flex items-start gap-3 text-rose-800">
+        <AlertCircle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+        <div>
+          <h2 className="text-sm font-black">Access Restricted</h2>
+          <p className="text-xs font-semibold mt-1">
+            Employee accounts may only view personal HR documents via My Documents.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

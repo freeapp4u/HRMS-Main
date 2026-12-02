@@ -16,6 +16,7 @@ import {
   computeCarryOverExpirationDate,
   inferLeaveYear,
 } from "./leaveUtils";
+import { sanitizeEmployeeDocId } from "./validation";
 
 export const UNIFIED_LEAVE_CSV_HEADERS = [
   "Employee ID",
@@ -775,7 +776,8 @@ export function buildLeaveImportCommitPlan(params: {
     const historicalTakenRemainder = Number(Math.max(0, row.leaveTaken - recordedTaken).toFixed(2));
     const openingIncludesCarryOver = params.openingBalanceInterpretation === "includes_carry_over";
 
-    const entId = `ENT_${row.employeeId}_${lt.id}_${row.leaveYear}`;
+    const safeEmpDocId = sanitizeEmployeeDocId(row.employeeId);
+    const entId = `ENT_${safeEmpDocId}_${lt.id}_${row.leaveYear}`;
     const existingEnt = params.existingEntitlements.find((e) => e.id === entId);
 
     const entitlementRec: LeaveEntitlement = {
@@ -807,7 +809,7 @@ export function buildLeaveImportCommitPlan(params: {
 
     if (row.carryOverDays > 0) {
       const srcYear = row.carryOverSourceYear || String(Number(row.leaveYear) - 1);
-      const coId = `CO_${row.employeeId}_${lt.id}_${srcYear}_${row.leaveYear}`;
+      const coId = `CO_${safeEmpDocId}_${lt.id}_${srcYear}_${row.leaveYear}`;
       const existingCo = params.existingCarryOvers.find((c) => c.id === coId);
       const carryRec: LeaveCarryOverRecord = {
         id: coId,
@@ -839,7 +841,7 @@ export function buildLeaveImportCommitPlan(params: {
     }
 
     if (row.additionalCredits > 0) {
-      const crAdjId = `ADJ_IMP_${row.employeeId}_${lt.id}_${row.leaveYear}_CR`;
+      const crAdjId = `ADJ_IMP_${safeEmpDocId}_${lt.id}_${row.leaveYear}_CR`;
       adjustmentsToUpsert.push({
         id: crAdjId,
         employeeId: row.employeeId,
@@ -864,7 +866,7 @@ export function buildLeaveImportCommitPlan(params: {
     }
 
     if (row.leaveAdjustments > 0) {
-      const dbAdjId = `ADJ_IMP_${row.employeeId}_${lt.id}_${row.leaveYear}_DB`;
+      const dbAdjId = `ADJ_IMP_${safeEmpDocId}_${lt.id}_${row.leaveYear}_DB`;
       adjustmentsToUpsert.push({
         id: dbAdjId,
         employeeId: row.employeeId,

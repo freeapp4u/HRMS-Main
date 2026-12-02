@@ -155,14 +155,14 @@ async function runVerification() {
   assert.equal(canAccessTab("leaves_register", deptHeadPerms, "Department Head", "Active"), false);
   assert.equal(canAccessTab("leaves_import", deptHeadPerms, "Department Head", "Active"), false);
 
-  // Medical must be read-only and exclude policy/reports for Employee
+  // Medical allows ESS create/edit (own scope) and strictly excludes approve/delete/policy/reports for Employee
   assert.equal(hasPermission(empPerms, "medical", "view", "dashboard"), true);
   assert.equal(hasPermission(empPerms, "medical", "view", "claims"), true);
   assert.equal(hasPermission(empPerms, "medical", "view", "family"), true);
   assert.equal(hasPermission(empPerms, "medical", "view", "policy"), false);
   assert.equal(hasPermission(empPerms, "medical", "view", "reports"), false);
-  assert.equal(hasPermission(empPerms, "medical", "create"), false);
-  assert.equal(hasPermission(empPerms, "medical", "edit"), false);
+  assert.equal(hasPermission(empPerms, "medical", "create"), true);
+  assert.equal(hasPermission(empPerms, "medical", "edit"), true);
   assert.equal(hasPermission(empPerms, "medical", "approve"), false);
   assert.equal(hasPermission(empPerms, "medical", "delete"), false);
   assert.equal(canAccessTab("medical_claims", empPerms, "Employee", "Active"), true);
@@ -171,7 +171,7 @@ async function runVerification() {
   assert.equal(resolveCanonicalTab("medical", empPerms, "Employee", "Active"), "medical_dashboard");
   assert.equal(getFirstPermittedTab(empPerms, "Employee"), "dashboard");
 
-  // 4. Legacy Employee role_permissions doc auto-upgrades medical/help/leaves to v4 read-only, while v4 respects Admin revocation
+  // 4. Legacy Employee role_permissions doc auto-upgrades leaves to v4 read-only and medical to v5 ESS, while v5 respects Admin revocation
   const legacyEmpPerm: RolePermissions = {
     ...getDefaultRolePermissions("Employee"),
     essCapabilitiesVersion: undefined,
@@ -196,17 +196,19 @@ async function runVerification() {
     },
   };
   const upgradedLegacy = normalizeRolePermissions(legacyEmpPerm);
-  assert.equal(upgradedLegacy.essCapabilitiesVersion, 4);
+  assert.equal(upgradedLegacy.essCapabilitiesVersion, 5);
   assert.equal(hasPermission(upgradedLegacy, "medical", "view"), true);
+  assert.equal(hasPermission(upgradedLegacy, "medical", "create"), true);
+  assert.equal(hasPermission(upgradedLegacy, "medical", "edit"), true);
   assert.equal(hasPermission(upgradedLegacy, "help", "view"), true);
   assert.equal(hasPermission(upgradedLegacy, "leaves", "create"), false);
   assert.equal(hasPermission(upgradedLegacy, "leaves", "edit"), false);
   assert.equal(hasPermission(upgradedLegacy, "leaves", "view", "balances"), true);
   assert.equal(hasPermission(upgradedLegacy, "leaves", "view", "history"), true);
 
-  const adminRevokedV4: RolePermissions = {
+  const adminRevokedV5: RolePermissions = {
     ...getDefaultRolePermissions("Employee"),
-    essCapabilitiesVersion: 4,
+    essCapabilitiesVersion: 5,
     modulePermissions: {
       ...getDefaultRolePermissions("Employee").modulePermissions,
       medical: {
@@ -216,9 +218,9 @@ async function runVerification() {
       },
     },
   };
-  const respectedV4 = normalizeRolePermissions(adminRevokedV4);
-  assert.equal(hasPermission(respectedV4, "medical", "view"), false);
-  assert.equal(hasPermission(respectedV4, "leaves", "create"), false);
+  const respectedV5 = normalizeRolePermissions(adminRevokedV5);
+  assert.equal(hasPermission(respectedV5, "medical", "view"), false);
+  assert.equal(hasPermission(respectedV5, "leaves", "create"), false);
 
   // 5. Record-level cross-employee isolation
   const ownAccess = assertEmployeeRecordAccess(empUser, empPerms, "medical", "EMP001", [], []);
@@ -308,7 +310,7 @@ async function runVerification() {
   assert.equal(capturedCategory, "unauthenticated");
   assert.ok(capturedMsg.length > 0);
   const genericMsg = getFirebaseErrorMessage({ code: "unavailable" }, "Offline", "Employee");
-  assert.ok(genericMsg.includes("unreachable") || genericMsg.includes("offline"));
+  assert.equal(genericMsg, "Unable to synchronize your records. Please retry or contact the system administrator.");
 
   // 7. Live Firestore connectivity check against ethiopian-re-hrms
   const connected = await verifyFirebaseConnection();

@@ -15,6 +15,21 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidEmployeeIdValue(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 64 &&
+        id.matches('^[a-zA-Z0-9/_\\.\\-]+$') &&
+        !id.matches('^[/\\.\\-].*') &&
+        !id.matches('.*[/\\.\\-]$') &&
+        !id.matches('.*\\.\\..*') &&
+        !id.matches('.*//.*');
+    }
+
+    function normalizeEmpDocId(empId) {
+      return empId.replace('[^a-zA-Z0-9_\\-]', '_');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -234,7 +249,8 @@ service cloud.firestore {
           (modId == 'account' && actionKey in ['view', 'edit'])
         )) ||
         (roleName == 'Employee' && (
-          (modId in ['dashboard', 'employees', 'attendance', 'leaves', 'medical', 'training', 'help'] && actionKey == 'view') ||
+          (modId in ['dashboard', 'employees', 'attendance', 'leaves', 'training', 'help'] && actionKey == 'view') ||
+          (modId == 'medical' && actionKey in ['view', 'create', 'edit']) ||
           (modId == 'requests' && actionKey in ['view', 'create', 'edit']) ||
           (modId in ['payroll', 'documents'] && actionKey in ['view', 'export', 'print']) ||
           (modId in ['notifications', 'account'] && actionKey in ['view', 'edit'])
@@ -279,7 +295,8 @@ service cloud.firestore {
         )) ||
         (roleName == 'Employee' && (
           (modId == 'leaves' && subId in ['balances', 'history'] && actionKey == 'view') ||
-          (modId == 'medical' && subId in ['dashboard', 'claims', 'family', 'insurance_welfare', 'reimbursement_request'] && actionKey == 'view') ||
+          (modId == 'medical' && subId in ['dashboard', 'insurance_welfare'] && actionKey == 'view') ||
+          (modId == 'medical' && subId in ['claims', 'family', 'reimbursement_request'] && actionKey in ['view', 'create', 'edit']) ||
           (modId == 'training' && subId in ['training_history', 'certificates', 'evaluations', 'development_plans', 'training_requests'] && actionKey == 'view') ||
           (modId == 'requests' && subId != 'review_queue' && actionKey in ['view', 'create', 'edit']) ||
           (modId in ['dashboard', 'employees', 'attendance', 'help'] && actionKey == 'view') ||
@@ -293,7 +310,8 @@ service cloud.firestore {
       return permData.get('essMigrated', false) != true ||
         (modId in ['medical', 'help'] && permData.get('essCapabilitiesVersion', 1) < 2) ||
         (modId in ['training', 'documents'] && permData.get('essCapabilitiesVersion', 1) < 3) ||
-        (modId == 'leaves' && permData.get('essCapabilitiesVersion', 1) < 4);
+        (modId == 'leaves' && permData.get('essCapabilitiesVersion', 1) < 4) ||
+        (modId == 'medical' && permData.get('essCapabilitiesVersion', 1) < 5);
     }
 
     function isLegacyEmployeeRoleDoc(roleName, modId) {
@@ -382,18 +400,33 @@ service cloud.firestore {
         );
     }
 
-    function isSelfLinkedEmployeeId(empId) {
-      return isValidId(empId) &&
+    function isSelfLinkedEmployeeDoc(empDocId, rawEmpId) {
+      return isValidId(empDocId) &&
         request.auth.token.email != null &&
-        exists(/databases/$(database)/documents/employees/$(empId)) &&
-        get(/databases/$(database)/documents/employees/$(empId)).data.status == 'Active' &&
-        get(/databases/$(database)/documents/employees/$(empId)).data.get('isDeleted', false) != true &&
+        exists(/databases/$(database)/documents/employees/$(empDocId)) &&
+        get(/databases/$(database)/documents/employees/$(empDocId)).data.employeeId == rawEmpId &&
+        get(/databases/$(database)/documents/employees/$(empDocId)).data.status == 'Active' &&
+        get(/databases/$(database)/documents/employees/$(empDocId)).data.get('isDeleted', false) != true &&
         (
-          get(/databases/$(database)/documents/employees/$(empId)).data.get('uid', null) == null ||
-          get(/databases/$(database)/documents/employees/$(empId)).data.get('uid', null) == request.auth.uid
+          get(/databases/$(database)/documents/employees/$(empDocId)).data.get('uid', null) == null ||
+          get(/databases/$(database)/documents/employees/$(empDocId)).data.get('uid', null) == request.auth.uid
         ) &&
-        get(/databases/$(database)/documents/employees/$(empId)).data.email is string &&
-        get(/databases/$(database)/documents/employees/$(empId)).data.email.trim().lower() == request.auth.token.email.lower();
+        get(/databases/$(database)/documents/employees/$(empDocId)).data.email is string &&
+        get(/databases/$(database)/documents/employees/$(empDocId)).data.email.trim().lower() == request.auth.token.email.lower();
+    }
+
+    function isSelfLinkedEmployeeId(empId) {
+      return isValidEmployeeIdValue(empId) &&
+        isSelfLinkedEmployeeDoc(normalizeEmpDocId(empId), empId);
+    }
+
+    function isValidEmployeeRecord(data, empDocId) {
+      return data.keys().hasAll(['employeeId', 'fullName', 'email', 'status']) &&
+        isValidEmployeeIdValue(data.employeeId) &&
+        normalizeEmpDocId(data.employeeId) == empDocId &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 384 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 256 &&
+        data.status in ['Active', 'Inactive'];
     }
 
     // Admin-provisioned invite lookup bound strictly to verified token email
@@ -438,7 +471,7 @@ service cloud.firestore {
     function isValidHRRequest(data) {
       return data.keys().hasAll(['id', 'employeeId', 'employeeName', 'requestType', 'subject', 'description', 'status', 'updatedDate']) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
         data.requestType in ['profile_update', 'attendance_correction', 'letter_request', 'medical_reimbursement', 'training_request', 'general_hr'] &&
         data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 256 &&
@@ -484,7 +517,7 @@ service cloud.firestore {
           'requestedBy', 'requestedDate', 'updatedBy', 'updatedDate'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.requestRefNo is string && data.requestRefNo.size() >= 2 && data.requestRefNo.size() <= 64 &&
         data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
         data.adjustmentType in [
@@ -522,7 +555,7 @@ service cloud.firestore {
           'createdDate', 'updatedDate'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.leaveType is string && data.leaveType.size() >= 1 && data.leaveType.size() <= 128 &&
         data.startDate is string && data.startDate.size() >= 8 && data.startDate.size() <= 16 &&
         data.endDate is string && data.endDate.size() >= 8 && data.endDate.size() <= 16 &&
@@ -542,7 +575,7 @@ service cloud.firestore {
           'leaveYear', 'openingBalance', 'annualEntitlement', 'updatedDate'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
         data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
         data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
@@ -558,7 +591,7 @@ service cloud.firestore {
           'leaveUtilized', 'expiredLeave', 'remainingBalance', 'lastUpdated'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
         data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
         data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
@@ -579,7 +612,7 @@ service cloud.firestore {
           'recordedDate', 'recordedBy'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
         data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
         data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
@@ -601,7 +634,7 @@ service cloud.firestore {
           'reason', 'performedBy', 'timestamp'
         ]) &&
         isValidId(data.id) &&
-        isValidId(data.employeeId) &&
+        isValidEmployeeIdValue(data.employeeId) &&
         data.leaveTypeId is string && data.leaveTypeId.size() >= 1 && data.leaveTypeId.size() <= 128 &&
         data.leaveTypeName is string && data.leaveTypeName.size() >= 1 && data.leaveTypeName.size() <= 128 &&
         data.leaveYear is string && data.leaveYear.size() >= 4 && data.leaveYear.size() <= 16 &&
@@ -669,6 +702,45 @@ service cloud.firestore {
         data.successfulRecords is number && data.successfulRecords >= 0 &&
         data.yearsCovered is list && data.yearsCovered.size() <= 50 &&
         data.status in ['Completed', 'Completed with Skips', 'Failed'];
+    }
+
+    function isValidFamilyMember(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'fullName', 'relationship', 'gender', 'dob',
+          'medicalEligibility', 'status', 'createdDate'
+        ]) &&
+        isValidId(data.id) &&
+        isValidEmployeeIdValue(data.employeeId) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 256 &&
+        data.relationship in ['Spouse', 'Child', 'Parent', 'Dependent', 'Other'] &&
+        data.gender in ['Male', 'Female'] &&
+        data.dob is string && data.dob.size() >= 8 && data.dob.size() <= 16 &&
+        data.medicalEligibility is bool &&
+        data.status in ['Active', 'Inactive'] &&
+        data.createdDate is string && data.createdDate.size() <= 64;
+    }
+
+    function isValidMedicalExpense(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'employeeName', 'beneficiaryType', 'beneficiaryName',
+          'relationship', 'medicalService', 'facilityName', 'expenseDate',
+          'invoiceNumber', 'amountETB', 'recordedBy', 'createdDate', 'updatedDate'
+        ]) &&
+        isValidId(data.id) &&
+        isValidEmployeeIdValue(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 256 &&
+        data.beneficiaryType in ['Employee', 'Family Member'] &&
+        data.beneficiaryName is string && data.beneficiaryName.size() >= 1 && data.beneficiaryName.size() <= 256 &&
+        data.relationship is string && data.relationship.size() >= 1 && data.relationship.size() <= 64 &&
+        data.medicalService is string && data.medicalService.size() >= 1 && data.medicalService.size() <= 512 &&
+        data.facilityName is string && data.facilityName.size() >= 1 && data.facilityName.size() <= 256 &&
+        data.expenseDate is string && data.expenseDate.size() >= 8 && data.expenseDate.size() <= 16 &&
+        data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 128 &&
+        data.amountETB is number && data.amountETB > 0 &&
+        (!('status' in data) || data.status in ['Pending', 'Approved', 'Paid', 'Rejected']) &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 256 &&
+        data.createdDate is string && data.createdDate.size() <= 64 &&
+        data.updatedDate is string && data.updatedDate.size() <= 64;
     }
 
     // =========================================================================
@@ -748,7 +820,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'emailVerified', 'fullName', 'ownerUid', 'status'])
             ) ||
             (
-              existing().get('employeeId', null) == null &&
+              existing().get('employeeId', null) in [null, ''] &&
               incoming().role == existing().role &&
               isSelfLinkedEmployeeId(incoming().get('employeeId', null)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['employeeId', 'lastLogin', 'emailVerified', 'fullName', 'ownerUid', 'status'])
@@ -778,7 +850,11 @@ service cloud.firestore {
         )) ||
         isEmployeeLinkedUid(existing()) ||
         isEmployeeSelfEmailMatch(existing()) ||
-        (hasModulePerm('employees', 'view') && (isOwnRecord(empId) || isOwnerEmail(existing().email)))
+        (hasModulePerm('employees', 'view') && (
+          isOwnRecord(existing().employeeId) ||
+          (getEmployeeId() is string && normalizeEmpDocId(getEmployeeId()) == empId) ||
+          isOwnerEmail(existing().email)
+        ))
       );
       allow list: if isVerifiedActive() && (
         isStaff() ||
@@ -792,26 +868,32 @@ service cloud.firestore {
         isEmployeeSelfEmailMatch(existing()) ||
         (hasModulePerm('employees', 'view') && isOwnRecord(existing().employeeId))
       );
-      allow create: if isVerifiedActive() && isValidId(empId) && !isEmployee() && (
-        isAdmin() || hasModulePerm('employees', 'create')
-      );
-      allow update: if isVerifiedActive() && isValidId(empId) && (
+      allow create: if isVerifiedActive() &&
+        isValidId(empId) &&
+        isValidEmployeeRecord(incoming(), empId) &&
+        !isEmployee() && (
+          isAdmin() || hasModulePerm('employees', 'create')
+        );
+      allow update: if isVerifiedActive() &&
+        isValidId(empId) &&
+        isValidEmployeeRecord(incoming(), empId) && (
         (
           !isEmployee() && (
             isAdmin() ||
-            hasModulePerm('employees', 'edit') ||
-            hasModulePerm('employees', 'delete') ||
-            (
-              hasModulePerm('requests', 'approve') &&
-              incoming().employeeId == existing().employeeId &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'altPhoneNumber', 'address', 'updatedDate', 'updatedBy'])
-            )
+            (incoming().employeeId == existing().employeeId && (
+              hasModulePerm('employees', 'edit') ||
+              hasModulePerm('employees', 'delete') ||
+              (
+                hasModulePerm('requests', 'approve') &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'altPhoneNumber', 'address', 'updatedDate', 'updatedBy'])
+              )
+            ))
           )
         ) ||
         (
           existing().status == 'Active' &&
           existing().get('isDeleted', false) != true &&
-          existing().get('uid', null) == null &&
+          existing().get('uid', null) in [null, ''] &&
           isOwnerEmail(existing().email) &&
           incoming().employeeId == existing().employeeId &&
           incoming().get('departmentId', null) == existing().get('departmentId', null) &&
@@ -823,7 +905,7 @@ service cloud.firestore {
         (
           isEmployee() &&
           hasModulePerm('employees', 'view') &&
-          isOwnRecord(empId) &&
+          (isOwnRecord(existing().employeeId) || (getEmployeeId() is string && normalizeEmpDocId(getEmployeeId()) == empId)) &&
           existing().status == 'Active' &&
           existing().get('isDeleted', false) != true &&
           incoming().employeeId == existing().employeeId &&
@@ -845,7 +927,7 @@ service cloud.firestore {
         allow read: if isVerifiedActive() && isValidId(empId) && (
           isStaff() ||
           isAuditor() ||
-          isOwnRecord(empId) ||
+          (getEmployeeId() is string && normalizeEmpDocId(getEmployeeId()) == empId) ||
           (
             exists(/databases/$(database)/documents/employees/$(empId)) &&
             (
@@ -1123,7 +1205,7 @@ service cloud.firestore {
       ) &&
         incoming().id is string &&
         incoming().employeeId is string &&
-        isValidId(incoming().employeeId) &&
+        isValidEmployeeIdValue(incoming().employeeId) &&
         incoming().basicSalary is number &&
         incoming().basicSalary >= 0;
       allow delete: if isAdmin() && isValidId(structId);
@@ -1202,14 +1284,47 @@ service cloud.firestore {
         (!isEmployee() && hasModulePerm('medical', 'view')) ||
         (hasModulePerm('medical', 'view') && (
           isOwnRecord(existing().employeeId) ||
+          isSelfLinkedEmployeeId(existing().employeeId) ||
+          ('ownerUid' in existing() && isOwnerUid(existing().ownerUid)) ||
           isOwnerEmail(existing().get('employeeEmail', null))
         ))
       );
-      allow create, update: if isVerifiedActive() && isValidId(fmId) && !isEmployee() && (
-        isAdmin() ||
-        hasModulePerm('medical', 'create') ||
-        hasModulePerm('medical', 'edit') ||
-        hasModulePerm('employees', 'edit')
+      allow create: if isVerifiedActive() &&
+        isValidId(fmId) &&
+        isValidFamilyMember(incoming()) &&
+        incoming().id == fmId && (
+        (
+          !isEmployee() && (
+            isAdmin() ||
+            hasModulePerm('medical', 'create') ||
+            hasModulePerm('employees', 'edit')
+          )
+        ) ||
+        (
+          isEmployee() &&
+          hasModulePerm('medical', 'create') &&
+          (isOwnRecord(incoming().employeeId) || isSelfLinkedEmployeeId(incoming().employeeId)) &&
+          incoming().get('ownerUid', request.auth.uid) == request.auth.uid
+        )
+      );
+      allow update: if isVerifiedActive() &&
+        isValidId(fmId) &&
+        isValidFamilyMember(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().employeeId == existing().employeeId && (
+        (
+          !isEmployee() && (
+            isAdmin() ||
+            hasModulePerm('medical', 'edit') ||
+            hasModulePerm('employees', 'edit')
+          )
+        ) ||
+        (
+          isEmployee() &&
+          hasModulePerm('medical', 'edit') &&
+          (isOwnRecord(existing().employeeId) || isSelfLinkedEmployeeId(existing().employeeId)) &&
+          incoming().get('ownerUid', existing().get('ownerUid', request.auth.uid)) == existing().get('ownerUid', request.auth.uid)
+        )
       );
       allow delete: if isVerifiedActive() && isValidId(fmId) && !isEmployee() && (
         isAdmin() || hasModulePerm('medical', 'delete')
@@ -1223,15 +1338,56 @@ service cloud.firestore {
         (!isEmployee() && hasModulePerm('medical', 'view')) ||
         (hasModulePerm('medical', 'view') && (
           isOwnRecord(existing().employeeId) ||
+          isSelfLinkedEmployeeId(existing().employeeId) ||
+          ('ownerUid' in existing() && isOwnerUid(existing().ownerUid)) ||
           isOwnerEmail(existing().get('employeeEmail', null))
         ))
       );
-      allow create, update: if isVerifiedActive() && isValidId(expId) && !isEmployee() && (
-        isAdmin() ||
-        hasModulePerm('medical', 'create') ||
-        hasModulePerm('medical', 'edit') ||
-        hasModulePerm('medical', 'approve') ||
-        hasModulePerm('requests', 'approve')
+      allow create: if isVerifiedActive() &&
+        isValidId(expId) &&
+        isValidMedicalExpense(incoming()) &&
+        incoming().id == expId && (
+        (
+          !isEmployee() && (
+            isAdmin() ||
+            hasModulePerm('medical', 'create') ||
+            hasModulePerm('medical', 'approve') ||
+            hasModulePerm('requests', 'approve')
+          )
+        ) ||
+        (
+          isEmployee() &&
+          hasModulePerm('medical', 'create') &&
+          (isOwnRecord(incoming().employeeId) || isSelfLinkedEmployeeId(incoming().employeeId)) &&
+          incoming().get('ownerUid', request.auth.uid) == request.auth.uid &&
+          incoming().get('status', 'Pending') == 'Pending' &&
+          incoming().get('reviewedBy', null) == null &&
+          incoming().get('reviewedDate', null) == null
+        )
+      );
+      allow update: if isVerifiedActive() &&
+        isValidId(expId) &&
+        isValidMedicalExpense(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().employeeId == existing().employeeId && (
+        (
+          !isEmployee() && (
+            isAdmin() ||
+            hasModulePerm('medical', 'edit') ||
+            hasModulePerm('medical', 'approve') ||
+            hasModulePerm('requests', 'approve')
+          )
+        ) ||
+        (
+          isEmployee() &&
+          hasModulePerm('medical', 'edit') &&
+          (isOwnRecord(existing().employeeId) || isSelfLinkedEmployeeId(existing().employeeId)) &&
+          existing().get('status', 'Pending') == 'Pending' &&
+          incoming().get('status', 'Pending') == 'Pending' &&
+          incoming().get('ownerUid', existing().get('ownerUid', request.auth.uid)) == existing().get('ownerUid', request.auth.uid) &&
+          incoming().get('reviewedBy', null) == existing().get('reviewedBy', null) &&
+          incoming().get('reviewedDate', null) == existing().get('reviewedDate', null)
+        )
       );
       allow delete: if isVerifiedActive() && isValidId(expId) && !isEmployee() && (
         isAdmin() || hasModulePerm('medical', 'delete')
@@ -1291,6 +1447,8 @@ service cloud.firestore {
         (!isEmployee() && hasModulePerm('medical', 'view')) ||
         (hasModulePerm('medical', 'view') && (
           isOwnRecord(existing().employeeId) ||
+          isSelfLinkedEmployeeId(existing().employeeId) ||
+          ('ownerUid' in existing() && isOwnerUid(existing().ownerUid)) ||
           isOwnerEmail(existing().get('employeeEmail', null))
         ))
       );
@@ -1409,7 +1567,7 @@ service cloud.firestore {
           incoming().userEmail.trim().lower() == request.auth.token.email.lower() &&
           incoming().module == 'Authentication' &&
           incoming().action == 'Automatic Account Linked' &&
-          isValidId(incoming().recordEntity)
+          isValidEmployeeIdValue(incoming().recordEntity)
         )
       );
       allow update, delete: if isAdmin() && isValidId(logId);
@@ -1544,7 +1702,7 @@ service cloud.firestore {
         isValidId(logId) &&
         incoming().keys().hasAll(['id', 'employeeId', 'userId', 'userEmail', 'action', 'referenceId', 'timestamp']) &&
         isValidId(incoming().id) &&
-        isValidId(incoming().employeeId) &&
+        isValidEmployeeIdValue(incoming().employeeId) &&
         incoming().action in ['View Payslip', 'Download Payslip', 'Print Payslip', 'View Approved Salary Record'] &&
         incoming().userId == request.auth.uid &&
         (isAdmin() || !isEmployee() || isOwnRecord(incoming().employeeId));

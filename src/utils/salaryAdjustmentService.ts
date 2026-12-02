@@ -250,7 +250,7 @@ function buildUpdatedSalaryStructure(
     : [newRevision, ...existingHistory];
 
   return {
-    id: existingStruct?.id || `SS_${adj.employeeId}`,
+    id: existingStruct?.id || `SS_${sanitizeFirestoreId(adj.employeeId)}`,
     employeeId: adj.employeeId,
     basicSalary: newBasic,
     salaryGrade: existingStruct?.salaryGrade || "",

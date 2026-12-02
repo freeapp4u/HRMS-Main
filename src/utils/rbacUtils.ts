@@ -18,6 +18,15 @@ import {
 export const UNAUTHORIZED_EMPLOYEE_RECORD_MSG =
   "You are not authorized to access this employee record.";
 
+export const MISSING_EMPLOYEE_LINK_MSG =
+  "Your account is not linked to an employee record. Please contact HR.";
+
+export const INSUFFICIENT_PERMISSION_MSG =
+  "You do not have permission to perform this action.";
+
+export const FIRESTORE_SYNC_ERROR_MSG =
+  "Unable to synchronize your records. Please retry or contact the system administrator.";
+
 export const DEFAULT_ROLES: SystemRole[] = [
   {
     id: "Administrator",
@@ -664,9 +673,14 @@ export const getDefaultRolePermissions = (roleId: string): RolePermissions => {
       logout: true,
     };
 
-    // 10. Benefits & Medical (Read-only own medical summary, expense claims, family members, insurance & welfare, and reimbursement requests via HR Requests)
+    // 10. Benefits & Medical (ESS: view own medical summary, register/edit own family members, submit/edit own pending medical claims, view insurance & welfare)
     modulePermissions.medical.enabled = true;
-    modulePermissions.medical.actions = { ...DEFAULT_ACTIONS, view: true };
+    modulePermissions.medical.actions = {
+      ...DEFAULT_ACTIONS,
+      view: true,
+      create: true,
+      edit: true,
+    };
     modulePermissions.medical.dataScope = "own";
     modulePermissions.medical.submenus = {
       dashboard: true,
@@ -786,7 +800,7 @@ export const getDefaultRolePermissions = (roleId: string): RolePermissions => {
     roleId,
     modulePermissions,
     essMigrated: roleId === "Employee",
-    essCapabilitiesVersion: roleId === "Employee" ? 4 : undefined,
+    essCapabilitiesVersion: roleId === "Employee" ? 5 : undefined,
     updatedBy: "System",
     updatedAt: new Date().toISOString(),
   };
@@ -804,7 +818,7 @@ export const normalizeRolePermissions = (
       updatedBy: perm.updatedBy || "System ESS Migration",
       updatedAt: perm.updatedAt || new Date().toISOString(),
       essMigrated: true,
-      essCapabilitiesVersion: 4,
+      essCapabilitiesVersion: 5,
     };
   }
 
@@ -938,6 +952,11 @@ export const normalizeRolePermissions = (
         normalized.leaves = JSON.parse(JSON.stringify(defaultForRole.modulePermissions.leaves));
       }
     }
+    if (!perm.essCapabilitiesVersion || perm.essCapabilitiesVersion < 5) {
+      if (defaultForRole.modulePermissions.medical) {
+        normalized.medical = JSON.parse(JSON.stringify(defaultForRole.modulePermissions.medical));
+      }
+    }
     EMPLOYEE_BLOCKED_ADMIN_MODULES.forEach((blocked) => {
       if (normalized[blocked]) {
         normalized[blocked].enabled = false;
@@ -950,7 +969,7 @@ export const normalizeRolePermissions = (
     ...perm,
     essMigrated: perm.essMigrated ?? perm.roleId === "Employee",
     essCapabilitiesVersion:
-      perm.roleId === "Employee" ? Math.max(4, perm.essCapabilitiesVersion || 0) : perm.essCapabilitiesVersion,
+      perm.roleId === "Employee" ? Math.max(5, perm.essCapabilitiesVersion || 0) : perm.essCapabilitiesVersion,
     modulePermissions: normalized,
   };
 };
@@ -1128,12 +1147,11 @@ export const resolveUserPermissions = (
       resolved.modulePermissions.notifications.actions.approve = false;
     }
     if (resolved.modulePermissions.medical) {
-      resolved.modulePermissions.medical.actions.create = false;
-      resolved.modulePermissions.medical.actions.edit = false;
       resolved.modulePermissions.medical.actions.delete = false;
       resolved.modulePermissions.medical.actions.approve = false;
       resolved.modulePermissions.medical.actions.export = false;
       resolved.modulePermissions.medical.actions.print = false;
+      resolved.modulePermissions.medical.actions.manage = false;
       if ("policy" in resolved.modulePermissions.medical.submenus) {
         resolved.modulePermissions.medical.submenus.policy = false;
       }

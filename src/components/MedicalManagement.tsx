@@ -1,9 +1,18 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { 
+import {
   Employee, Department, CompanyConfig, User, ModulePermission,
-  FamilyMember, MedicalExpense, MedicalPolicyConfig, RelationshipType 
+  FamilyMember, MedicalExpense, MedicalPolicyConfig, RelationshipType,
+  EmployeeBenefit, HRRequest, MedicalClaimStatus
 } from "../types";
-import { getDepartmentHeadManagedDeptIds } from "../utils/rbacUtils";
+import {
+  getDepartmentHeadManagedDeptIds,
+  resolveOwnEmployeeRecord,
+  getSubmenuActionPermission,
+  UNAUTHORIZED_EMPLOYEE_RECORD_MSG,
+  MISSING_EMPLOYEE_LINK_MSG,
+  INSUFFICIENT_PERMISSION_MSG,
+  FIRESTORE_SYNC_ERROR_MSG
+} from "../utils/rbacUtils";
 import { formatReportDateTime, ReportExportPayload } from "../utils/reportBranding";
 import CompanyReportHeader from "./reports/CompanyReportHeader";
 import ReportPrintButton from "./reports/ReportPrintButton";
@@ -13,7 +22,8 @@ import {
   FileSpreadsheet, RefreshCw, Calculator, Ban, Info, AlertTriangle,
   FileText, CheckCircle2, ShieldAlert, Clock, ArrowRight,
   Sliders, Settings, ChevronRight, Download, Filter, UserCheck, Layers, Award,
-  HeartPulse, UserPlus, Users, DollarSign, ExternalLink, ShieldCheck, Stethoscope, Building2, Upload
+  HeartPulse, UserPlus, Users, DollarSign, ExternalLink, ShieldCheck, Stethoscope, Building2, Upload,
+  Lock, Send, AlertCircle
 } from "lucide-react";
 import { uploadFileToStorage } from "../firebase";
 import {
@@ -21,7 +31,8 @@ import {
   validateMedicalFamilyForm,
   validateMedicalPolicyForm,
   validateDocumentUpload,
-  focusFirstInvalidField
+  focusFirstInvalidField,
+  sanitizeEmployeeDocId
 } from "../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "./ui/FormFeedback";
 import { useToast, ConfirmDialog } from "./ui/ToastProvider";
@@ -29,19 +40,25 @@ import { useToast, ConfirmDialog } from "./ui/ToastProvider";
 interface MedicalManagementProps {
   medicalExpenses: MedicalExpense[];
   familyMembers: FamilyMember[];
+  employeeBenefits?: EmployeeBenefit[];
+  hrRequests?: HRRequest[];
   employees: Employee[];
   departments: Department[];
   companyConfig: CompanyConfig;
   currentUser: User | null;
   initialSubTab?: string;
+  requestedEmployeeId?: string | null;
+  syncError?: string | null;
+  onRetrySync?: () => Promise<boolean> | boolean;
   onSubTabChange?: (subTab: string) => void;
   permissions?: ModulePermission;
-  onAddMedicalExpense: (record: MedicalExpense) => boolean;
-  onUpdateMedicalExpense: (record: MedicalExpense) => void;
-  onDeleteMedicalExpense: (id: string) => void;
-  onAddFamilyMember: (record: FamilyMember) => boolean;
-  onUpdateFamilyMember: (record: FamilyMember) => void;
-  onDeleteFamilyMember?: (id: string) => boolean;
+  onAddMedicalExpense: (record: MedicalExpense) => Promise<boolean> | boolean;
+  onUpdateMedicalExpense: (record: MedicalExpense) => Promise<boolean> | boolean | void;
+  onDeleteMedicalExpense: (id: string) => Promise<boolean> | boolean | void;
+  onAddFamilyMember: (record: FamilyMember) => Promise<boolean> | boolean;
+  onUpdateFamilyMember: (record: FamilyMember) => Promise<boolean> | boolean | void;
+  onDeleteFamilyMember?: (id: string) => Promise<boolean> | boolean;
+  onSubmitHRRequest?: (req: HRRequest) => Promise<boolean> | boolean;
   onUpdateConfig: (config: CompanyConfig) => void;
   onLogAction: (module: string, action: string, record: string, details: string) => void;
 }
@@ -49,11 +66,16 @@ interface MedicalManagementProps {
 export default function MedicalManagement({
   medicalExpenses,
   familyMembers,
+  employeeBenefits = [],
+  hrRequests = [],
   employees,
   departments,
   companyConfig,
   currentUser,
   initialSubTab = "dashboard",
+  requestedEmployeeId,
+  syncError,
+  onRetrySync,
   onSubTabChange,
   permissions,
   onAddMedicalExpense,
@@ -62,16 +84,48 @@ export default function MedicalManagement({
   onAddFamilyMember,
   onUpdateFamilyMember,
   onDeleteFamilyMember,
+  onSubmitHRRequest,
   onUpdateConfig,
   onLogAction
 }: MedicalManagementProps) {
   const isEmployee = currentUser?.role === "Employee";
-  const canCreate = !isEmployee && (permissions ? permissions.actions.create : currentUser?.role !== "Auditor");
-  const canEdit = !isEmployee && (permissions ? permissions.actions.edit : currentUser?.role !== "Auditor");
-  const canDelete = !isEmployee && (permissions ? permissions.actions.delete : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer"));
-  const canApprove = !isEmployee && (permissions ? permissions.actions.approve : currentUser?.role === "Administrator");
+  const myEmployee = useMemo(
+    () => resolveOwnEmployeeRecord(currentUser, employees),
+    [currentUser, employees]
+  );
+  const hasEmployeeLink = !isEmployee || Boolean(myEmployee);
+
+  const canCreate =
+    hasEmployeeLink &&
+    (permissions ? (permissions.enabled && permissions.actions.create) : currentUser?.role !== "Auditor");
+  const canEdit =
+    hasEmployeeLink &&
+    (permissions ? (permissions.enabled && permissions.actions.edit) : currentUser?.role !== "Auditor");
+  const canDelete =
+    !isEmployee &&
+    (permissions
+      ? (permissions.enabled && permissions.actions.delete)
+      : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer"));
+  const canApprove =
+    !isEmployee &&
+    (permissions
+      ? (permissions.enabled && permissions.actions.approve)
+      : (currentUser?.role === "Administrator" || currentUser?.role === "HR Officer"));
   const canExport = !isEmployee && (permissions ? permissions.actions.export : true);
   const canPrint = !isEmployee && (permissions ? permissions.actions.print : canExport);
+
+  const canCreateClaim =
+    hasEmployeeLink &&
+    (permissions ? getSubmenuActionPermission(permissions, "claims", "create", canCreate) : canCreate);
+  const canEditClaim =
+    hasEmployeeLink &&
+    (permissions ? getSubmenuActionPermission(permissions, "claims", "edit", canEdit) : canEdit);
+  const canCreateFamily =
+    hasEmployeeLink &&
+    (permissions ? getSubmenuActionPermission(permissions, "family", "create", canCreate) : canCreate);
+  const canEditFamily =
+    hasEmployeeLink &&
+    (permissions ? getSubmenuActionPermission(permissions, "family", "edit", canEdit) : canEdit);
 
   const canViewSub = (subId: string) => {
     if (isEmployee && (subId === "policy" || subId === "reports")) {
@@ -84,30 +138,37 @@ export default function MedicalManagement({
     return permissions.submenus[subId] !== false;
   };
 
+  const isUnauthorizedTarget = Boolean(
+    isEmployee && requestedEmployeeId && (!myEmployee || requestedEmployeeId !== myEmployee.employeeId)
+  );
+
   const isDeptHead = currentUser?.role === "Department Head";
   const managedDeptIds = useMemo(
     () => (isDeptHead ? getDepartmentHeadManagedDeptIds(currentUser, departments, employees) : []),
     [isDeptHead, currentUser, departments, employees]
   );
 
-  // Navigation Subtab state (dashboard, claims, family, policy, reports)
+  const allAllowedTabs = isEmployee
+    ? ["dashboard", "claims", "family", "insurance_welfare", "reimbursement_request"]
+    : ["dashboard", "claims", "family", "policy", "reports", "insurance_welfare"];
+
+  // Navigation Subtab state
   const [activeSubTab, setActiveSubTab] = useState<string>(() => {
-    if (initialSubTab && ["dashboard", "claims", "family", "policy", "reports"].includes(initialSubTab) && canViewSub(initialSubTab)) {
+    if (initialSubTab && allAllowedTabs.includes(initialSubTab) && canViewSub(initialSubTab)) {
       return initialSubTab;
     }
-    const firstAllowed = ["dashboard", "claims", "family", "policy", "reports"].find(canViewSub);
+    const firstAllowed = allAllowedTabs.find(canViewSub);
     return firstAllowed || "dashboard";
   });
 
   useEffect(() => {
-    const allowed = ["dashboard", "claims", "family", "policy", "reports"];
-    if (initialSubTab && allowed.includes(initialSubTab) && canViewSub(initialSubTab)) {
+    if (initialSubTab && allAllowedTabs.includes(initialSubTab) && canViewSub(initialSubTab)) {
       setActiveSubTab(initialSubTab);
     } else {
-      const firstAllowed = allowed.find(canViewSub);
+      const firstAllowed = allAllowedTabs.find(canViewSub);
       if (firstAllowed) setActiveSubTab(firstAllowed);
     }
-  }, [initialSubTab, permissions]);
+  }, [initialSubTab, permissions, isEmployee]);
 
   const changeSubTab = (subTab: string) => {
     if (!canViewSub(subTab)) return;
@@ -116,6 +177,19 @@ export default function MedicalManagement({
       onSubTabChange(subTab);
     }
   };
+
+  // ESS Medical Reimbursement Request Form State
+  const [reimbBeneficiaryType, setReimbBeneficiaryType] = useState<"Employee" | "Family Member">("Employee");
+  const [reimbFamilyId, setReimbFamilyId] = useState("");
+  const [reimbService, setReimbService] = useState("");
+  const [reimbFacility, setReimbFacility] = useState("");
+  const [reimbDate, setReimbDate] = useState(new Date().toISOString().split("T")[0]);
+  const [reimbInvoice, setReimbInvoice] = useState("");
+  const [reimbAmount, setReimbAmount] = useState("");
+  const [reimbNotes, setReimbNotes] = useState("");
+  const [reimbReceiptUrl, setReimbReceiptUrl] = useState("");
+  const [reimbUploading, setReimbUploading] = useState(false);
+  const [reimbSubmitting, setReimbSubmitting] = useState(false);
 
   // Policy configuration with fallback
   const medicalPolicy: MedicalPolicyConfig = useMemo(() => {
@@ -128,20 +202,19 @@ export default function MedicalManagement({
   }, [companyConfig]);
 
   const activeEmployees = useMemo(() => employees.filter(e => {
-    if (e.status !== "Active") return false;
-    if (currentUser?.role === "Employee") {
-      return e.email.toLowerCase() === currentUser.email.toLowerCase() || e.employeeId === currentUser.employeeId;
+    if (e.status !== "Active" || e.isDeleted) return false;
+    if (isEmployee) {
+      return Boolean(myEmployee && e.employeeId === myEmployee.employeeId);
     }
     if (isDeptHead && managedDeptIds.length > 0) {
       return managedDeptIds.includes(e.departmentId);
     }
     return true;
-  }), [employees, currentUser, isDeptHead, managedDeptIds]);
+  }), [employees, isEmployee, myEmployee, isDeptHead, managedDeptIds]);
 
   const isRecordInScope = (employeeId: string) => {
-    if (currentUser?.role === "Employee") {
-      const myEmp = employees.find(e => e.email.toLowerCase() === currentUser.email.toLowerCase());
-      return (myEmp && employeeId === myEmp.employeeId) || (currentUser.employeeId && employeeId === currentUser.employeeId);
+    if (isEmployee) {
+      return Boolean(myEmployee && employeeId === myEmployee.employeeId);
     }
     if (isDeptHead && managedDeptIds.length > 0) {
       const emp = employees.find(e => e.employeeId === employeeId);
@@ -150,14 +223,16 @@ export default function MedicalManagement({
     return true;
   };
 
+  const scopedMedicalExpenses = useMemo(
+    () => medicalExpenses.filter(m => isRecordInScope(m.employeeId)),
+    [medicalExpenses, isEmployee, myEmployee, isDeptHead, managedDeptIds]
+  );
+
   // Calculate per-employee medical summary (Employee Expenses, Family Expenses, Remaining Allocation)
   const employeeMedicalSummaries = useMemo(() => {
     const defaultAllocation = medicalPolicy.defaultFamilyAllocationETB || 100000;
     return activeEmployees.map(emp => {
-      const empMatchesUser =
-        (currentUser?.employeeId && emp.employeeId === currentUser.employeeId) ||
-        (currentUser?.email && emp.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase());
-      if (isEmployee && !empMatchesUser) return null;
+      if (isEmployee && (!myEmployee || emp.employeeId !== myEmployee.employeeId)) return null;
       const empExpenses = medicalExpenses
         .filter(m => m.employeeId === emp.employeeId && m.beneficiaryType === "Employee")
         .reduce((sum, m) => sum + (m.amountETB || 0), 0);
@@ -236,6 +311,7 @@ export default function MedicalManagement({
   const [claimDocUploading, setClaimDocUploading] = useState(false);
   const [claimDocUploadStatus, setClaimDocUploadStatus] = useState("");
   const [claimRemarks, setClaimRemarks] = useState("");
+  const [claimStatus, setClaimStatus] = useState<MedicalClaimStatus>("Pending");
   const [claimAdminBypass, setClaimAdminBypass] = useState(false);
 
   const toast = useToast();
@@ -243,6 +319,7 @@ export default function MedicalManagement({
   const [claimSuccess, setClaimSuccess] = useState("");
   const [claimFieldErrors, setClaimFieldErrors] = useState<Record<string, string>>({});
   const [isSavingClaim, setIsSavingClaim] = useState(false);
+  const [retryingSync, setRetryingSync] = useState(false);
 
   const [confirmState, setConfirmState] = useState<{
     isOpen: boolean;
@@ -278,9 +355,19 @@ export default function MedicalManagement({
       e.target.value = "";
       return;
     }
+    if (isEmployee && !myEmployee) {
+      setClaimError(MISSING_EMPLOYEE_LINK_MSG);
+      toast.showError(MISSING_EMPLOYEE_LINK_MSG);
+      e.target.value = "";
+      return;
+    }
     setClaimDocUploading(true);
     try {
-      const targetEmp = claimEmpId || currentUser?.employeeId || "general";
+      const targetEmp = sanitizeEmployeeDocId(
+        isEmployee && myEmployee
+          ? myEmployee.employeeId
+          : (claimEmpId || currentUser?.employeeId || "general")
+      );
       const uploaded = await uploadFileToStorage(`medical_receipts/${targetEmp}`, file);
       setClaimDocUrl(uploaded.url);
       setClaimDocUploadStatus(`Uploaded '${file.name}' to Firebase Storage.`);
@@ -321,7 +408,7 @@ export default function MedicalManagement({
   }, [claimEmpId, employeeMedicalSummaries, selectedClaim]);
 
   const resetClaimForm = () => {
-    const firstEmp = activeEmployees[0]?.employeeId || "";
+    const firstEmp = isEmployee ? (myEmployee?.employeeId || "") : (activeEmployees[0]?.employeeId || "");
     setClaimEmpId(firstEmp);
     setClaimBenType("Family Member");
     const empFams = familyMembers.filter(f => f.employeeId === firstEmp && f.status === "Active");
@@ -334,6 +421,7 @@ export default function MedicalManagement({
     setClaimDocUrl("");
     setClaimDocUploadStatus("");
     setClaimRemarks("");
+    setClaimStatus("Pending");
     setClaimAdminBypass(false);
     setClaimError("");
     setClaimSuccess("");
@@ -341,12 +429,30 @@ export default function MedicalManagement({
   };
 
   const handleOpenClaimAdd = () => {
+    if (!canCreateClaim) {
+      toast.showError(hasEmployeeLink ? INSUFFICIENT_PERMISSION_MSG : MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
     setSelectedClaim(null);
     resetClaimForm();
     setClaimModalOpen(true);
   };
 
   const handleOpenClaimEdit = (rec: MedicalExpense) => {
+    if (!canEditClaim) {
+      toast.showError(hasEmployeeLink ? INSUFFICIENT_PERMISSION_MSG : MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
+    if (isEmployee) {
+      if (!myEmployee || rec.employeeId !== myEmployee.employeeId) {
+        toast.showError(INSUFFICIENT_PERMISSION_MSG);
+        return;
+      }
+      if ((rec.status || "Pending") !== "Pending") {
+        toast.showError("Only Pending medical claims can be modified.");
+        return;
+      }
+    }
     setSelectedClaim(rec);
     setClaimEmpId(rec.employeeId);
     setClaimBenType(rec.beneficiaryType);
@@ -359,6 +465,7 @@ export default function MedicalManagement({
     setClaimDocUrl(rec.supportingDocumentUrl || "");
     setClaimDocUploadStatus("");
     setClaimRemarks(rec.remarks || "");
+    setClaimStatus(rec.status || "Pending");
     setClaimAdminBypass(false);
     setClaimError("");
     setClaimSuccess("");
@@ -366,11 +473,21 @@ export default function MedicalManagement({
     setClaimModalOpen(true);
   };
 
-  const handleSaveClaimSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveClaimSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isSavingClaim) return;
     setClaimError("");
     setClaimSuccess("");
+
+    if (isEmployee && !myEmployee) {
+      setClaimError(MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
+    const targetEmpId = isEmployee && myEmployee ? myEmployee.employeeId : claimEmpId;
+    if (isEmployee && myEmployee && claimEmpId !== myEmployee.employeeId) {
+      setClaimError(INSUFFICIENT_PERMISSION_MSG);
+      return;
+    }
 
     const existingInvoices = medicalExpenses
       .filter((m) => !selectedClaim || m.id !== selectedClaim.id)
@@ -378,7 +495,7 @@ export default function MedicalManagement({
       .filter(Boolean);
 
     const validation = validateMedicalClaimForm({
-      employeeId: claimEmpId,
+      employeeId: targetEmpId,
       beneficiaryType: claimBenType,
       familyMemberId: claimFamilyMemberId,
       medicalService: claimService,
@@ -403,9 +520,9 @@ export default function MedicalManagement({
       return;
     }
 
-    const empObj = employees.find(e => e.employeeId === claimEmpId);
+    const empObj = employees.find(e => e.employeeId === targetEmpId);
     if (!empObj) {
-      const msg = "Invalid Employee ID.";
+      const msg = isEmployee ? MISSING_EMPLOYEE_LINK_MSG : "Invalid Employee ID.";
       setClaimFieldErrors({ claimEmpId: msg });
       setClaimError(msg);
       focusFirstInvalidField({ claimEmpId: msg }, e.currentTarget);
@@ -416,7 +533,7 @@ export default function MedicalManagement({
     let rel: "Self" | RelationshipType = "Self";
 
     if (claimBenType === "Family Member") {
-      const famObj = familyMembers.find(f => f.id === claimFamilyMemberId);
+      const famObj = familyMembers.find(f => f.id === claimFamilyMemberId && f.employeeId === targetEmpId);
       if (!famObj) {
         const msg = "Please select an eligible family member beneficiary.";
         setClaimFieldErrors({ claimFamilyMemberId: msg });
@@ -431,9 +548,16 @@ export default function MedicalManagement({
     setClaimFieldErrors({});
     setIsSavingClaim(true);
 
+    const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+    const effectiveStatus: MedicalClaimStatus = isEmployee
+      ? "Pending"
+      : (canApprove ? claimStatus : (selectedClaim?.status || "Pending"));
+
     const newClaim: MedicalExpense = {
       id: selectedClaim ? selectedClaim.id : `MED_${Date.now()}`,
-      employeeId: claimEmpId,
+      employeeId: targetEmpId,
+      employeeEmail: empObj.email.trim().toLowerCase(),
+      ownerUid: selectedClaim?.ownerUid || (isEmployee ? currentUser?.id : empObj.uid),
       employeeName: empObj.fullName,
       beneficiaryType: claimBenType,
       familyMemberId: claimBenType === "Family Member" ? claimFamilyMemberId : undefined,
@@ -445,21 +569,34 @@ export default function MedicalManagement({
       invoiceNumber: claimInvoiceNo.trim(),
       amountETB: Number(claimAmount),
       supportingDocumentUrl: claimDocUrl.trim() || undefined,
+      status: effectiveStatus,
+      reviewedBy:
+        !isEmployee && canApprove && effectiveStatus !== "Pending"
+          ? (selectedClaim?.reviewedBy || currentUser?.email || "hr@ethiopianre.com")
+          : selectedClaim?.reviewedBy,
+      reviewedDate:
+        !isEmployee && canApprove && effectiveStatus !== "Pending"
+          ? (selectedClaim?.reviewedDate || nowStamp)
+          : selectedClaim?.reviewedDate,
       remarks: claimRemarks.trim(),
-      recordedBy: currentUser?.email || "system@ethiopianre.com",
-      createdDate: selectedClaim ? selectedClaim.createdDate : new Date().toISOString().replace("T", " ").substring(0, 19),
-      updatedDate: new Date().toISOString().replace("T", " ").substring(0, 19)
+      recordedBy: selectedClaim?.recordedBy || currentUser?.email || "system@ethiopianre.com",
+      createdDate: selectedClaim ? selectedClaim.createdDate : nowStamp,
+      updatedDate: nowStamp
     };
 
     if (selectedClaim) {
-      onUpdateMedicalExpense(newClaim);
+      const updateResult = await onUpdateMedicalExpense(newClaim);
       setIsSavingClaim(false);
+      if (updateResult === false) {
+        setClaimError(FIRESTORE_SYNC_ERROR_MSG);
+        return;
+      }
       setClaimSuccess("Medical expense claim updated successfully!");
       toast.showSuccess(`Updated medical claim #${newClaim.invoiceNumber} (${newClaim.amountETB.toLocaleString()} ETB).`, "Claim Updated");
       onLogAction("Medical", "Update Expense Claim", newClaim.id, `Updated claim for ${newClaim.beneficiaryName} (${newClaim.amountETB} ETB)`);
       setClaimModalOpen(false);
     } else {
-      const ok = onAddMedicalExpense(newClaim);
+      const ok = await onAddMedicalExpense(newClaim);
       setIsSavingClaim(false);
       if (ok) {
         setClaimSuccess("Medical expense claim recorded successfully!");
@@ -467,7 +604,7 @@ export default function MedicalManagement({
         onLogAction("Medical", "Create Expense Claim", newClaim.id, `Recorded medical claim of ${newClaim.amountETB} ETB for ${newClaim.beneficiaryName} at ${newClaim.facilityName}`);
         setClaimModalOpen(false);
       } else {
-        setClaimError("Could not save claim record.");
+        setClaimError(FIRESTORE_SYNC_ERROR_MSG);
       }
     }
   };
@@ -484,10 +621,12 @@ export default function MedicalManagement({
       ),
       confirmText: "Delete Claim",
       variant: "danger",
-      onConfirm: () => {
-        onDeleteMedicalExpense(rec.id);
-        onLogAction("Medical", "Delete Expense Claim", rec.id, `Deleted claim #${rec.invoiceNumber} for ${rec.beneficiaryName}`);
-        toast.showSuccess(`Deleted claim #${rec.invoiceNumber || rec.id}.`, "Claim Deleted");
+      onConfirm: async () => {
+        const ok = await onDeleteMedicalExpense(rec.id);
+        if (ok !== false) {
+          onLogAction("Medical", "Delete Expense Claim", rec.id, `Deleted claim #${rec.invoiceNumber} for ${rec.beneficiaryName}`);
+          toast.showSuccess(`Deleted claim #${rec.invoiceNumber || rec.id}.`, "Claim Deleted");
+        }
         setConfirmState(null);
       }
     });
@@ -528,7 +667,7 @@ export default function MedicalManagement({
   };
 
   const resetFamForm = () => {
-    setFamEmpId(activeEmployees[0]?.employeeId || "");
+    setFamEmpId(isEmployee ? (myEmployee?.employeeId || "") : (activeEmployees[0]?.employeeId || ""));
     setFamFullName("");
     setFamRelationship("Spouse");
     setFamGender("Female");
@@ -542,13 +681,27 @@ export default function MedicalManagement({
   };
 
   const handleOpenFamAdd = (empId?: string) => {
+    if (!canCreateFamily) {
+      toast.showError(hasEmployeeLink ? INSUFFICIENT_PERMISSION_MSG : MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
     setSelectedFam(null);
     resetFamForm();
-    if (empId) setFamEmpId(empId);
+    if (empId && (!isEmployee || empId === myEmployee?.employeeId)) {
+      setFamEmpId(empId);
+    }
     setFamModalOpen(true);
   };
 
   const handleOpenFamEdit = (fam: FamilyMember) => {
+    if (!canEditFamily) {
+      toast.showError(hasEmployeeLink ? INSUFFICIENT_PERMISSION_MSG : MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
+    if (isEmployee && (!myEmployee || fam.employeeId !== myEmployee.employeeId)) {
+      toast.showError(INSUFFICIENT_PERMISSION_MSG);
+      return;
+    }
     setSelectedFam(fam);
     setFamEmpId(fam.employeeId);
     setFamFullName(fam.fullName);
@@ -564,14 +717,24 @@ export default function MedicalManagement({
     setFamModalOpen(true);
   };
 
-  const handleSaveFamSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveFamSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isSavingFam) return;
     setFamError("");
     setFamSuccess("");
 
+    if (isEmployee && !myEmployee) {
+      setFamError(MISSING_EMPLOYEE_LINK_MSG);
+      return;
+    }
+    const targetEmpId = isEmployee && myEmployee ? myEmployee.employeeId : famEmpId;
+    if (isEmployee && myEmployee && famEmpId !== myEmployee.employeeId) {
+      setFamError(INSUFFICIENT_PERMISSION_MSG);
+      return;
+    }
+
     const validation = validateMedicalFamilyForm({
-      employeeId: famEmpId,
+      employeeId: targetEmpId,
       fullName: famFullName,
       relationship: famRelationship,
       gender: famGender,
@@ -586,9 +749,9 @@ export default function MedicalManagement({
       return;
     }
 
-    const empObj = employees.find(e => e.employeeId === famEmpId);
+    const empObj = employees.find(e => e.employeeId === targetEmpId);
     if (!empObj) {
-      const msg = "Invalid Employee ID.";
+      const msg = isEmployee ? MISSING_EMPLOYEE_LINK_MSG : "Invalid Employee ID.";
       setFamFieldErrors({ famEmpId: msg });
       setFamError(msg);
       focusFirstInvalidField({ famEmpId: msg }, e.currentTarget);
@@ -598,9 +761,12 @@ export default function MedicalManagement({
     setFamFieldErrors({});
     setIsSavingFam(true);
 
+    const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
     const newFam: FamilyMember = {
       id: selectedFam ? selectedFam.id : `FAM_${Date.now()}`,
-      employeeId: famEmpId,
+      employeeId: targetEmpId,
+      employeeEmail: empObj.email.trim().toLowerCase(),
+      ownerUid: selectedFam?.ownerUid || (isEmployee ? currentUser?.id : empObj.uid),
       fullName: famFullName.trim(),
       relationship: famRelationship,
       gender: famGender,
@@ -608,19 +774,23 @@ export default function MedicalManagement({
       phoneNumber: famPhone.trim() || undefined,
       medicalEligibility: famEligibility,
       status: famStatus,
-      createdDate: selectedFam ? selectedFam.createdDate : new Date().toISOString().replace("T", " ").substring(0, 19),
-      updatedDate: new Date().toISOString().replace("T", " ").substring(0, 19)
+      createdDate: selectedFam ? selectedFam.createdDate : nowStamp,
+      updatedDate: nowStamp
     };
 
     if (selectedFam) {
-      onUpdateFamilyMember(newFam);
+      const updateResult = await onUpdateFamilyMember(newFam);
       setIsSavingFam(false);
+      if (updateResult === false) {
+        setFamError(FIRESTORE_SYNC_ERROR_MSG);
+        return;
+      }
       setFamSuccess("Family member record updated!");
       toast.showSuccess(`Updated family dependent ${newFam.fullName}.`, "Family Member Updated");
       onLogAction("Medical", "Update Family Member", newFam.id, `Updated family record of ${newFam.fullName} (${newFam.relationship}) for employee ${empObj.fullName}`);
       setFamModalOpen(false);
     } else {
-      const ok = onAddFamilyMember(newFam);
+      const ok = await onAddFamilyMember(newFam);
       setIsSavingFam(false);
       if (ok) {
         setFamSuccess("Family member registered successfully!");
@@ -628,7 +798,7 @@ export default function MedicalManagement({
         onLogAction("Medical", "Create Family Member", newFam.id, `Registered family member ${newFam.fullName} (${newFam.relationship}) for employee ${empObj.fullName}`);
         setFamModalOpen(false);
       } else {
-        setFamError("Could not save family record.");
+        setFamError(FIRESTORE_SYNC_ERROR_MSG);
       }
     }
   };
@@ -645,11 +815,13 @@ export default function MedicalManagement({
       ),
       confirmText: `Set ${updatedStatus}`,
       variant: updatedStatus === "Inactive" ? "warning" : "primary",
-      onConfirm: () => {
+      onConfirm: async () => {
         const updated = { ...fam, status: updatedStatus as any, updatedDate: new Date().toISOString().replace("T", " ").substring(0, 19) };
-        onUpdateFamilyMember(updated);
-        onLogAction("Medical", "Toggle Family Status", fam.id, `Set status of ${fam.fullName} to ${updatedStatus}`);
-        toast.showInfo(`${fam.fullName} is now ${updatedStatus}.`, "Status Updated");
+        const ok = await onUpdateFamilyMember(updated);
+        if (ok !== false) {
+          onLogAction("Medical", "Toggle Family Status", fam.id, `Set status of ${fam.fullName} to ${updatedStatus}`);
+          toast.showInfo(`${fam.fullName} is now ${updatedStatus}.`, "Status Updated");
+        }
         setConfirmState(null);
       }
     });
@@ -707,7 +879,7 @@ export default function MedicalManagement({
       });
     } else {
       csv += "Claim ID,Employee ID,Employee Name,Beneficiary Type,Beneficiary Name,Relationship,Service,Facility,Date,Invoice No,Amount ETB\r\n";
-      medicalExpenses.forEach(m => {
+      scopedMedicalExpenses.forEach(m => {
         csv += `"${m.id}","${m.employeeId}","${m.employeeName}","${m.beneficiaryType}","${m.beneficiaryName}","${m.relationship}","${m.medicalService}","${m.facilityName}","${m.expenseDate}","${m.invoiceNumber}","${m.amountETB}"\r\n`;
       });
     }
@@ -777,7 +949,7 @@ export default function MedicalManagement({
       };
     }
 
-    const totalClaims = medicalExpenses.reduce((s, m) => s + m.amountETB, 0);
+    const totalClaims = scopedMedicalExpenses.reduce((s, m) => s + m.amountETB, 0);
     return {
       reportTitle: "Medical Expense Claims Audit Log Report",
       filePrefix: "Medical_Claims_Report",
@@ -786,7 +958,7 @@ export default function MedicalManagement({
       generatedBy: currentUser?.fullName || currentUser?.email,
       orientation: "landscape",
       summaryMetrics: [
-        { label: "Total Claims", value: `${medicalExpenses.length}` },
+        { label: "Total Claims", value: `${scopedMedicalExpenses.length}` },
         { label: "Total Claim Amount", value: `${totalClaims.toLocaleString()} ETB` }
       ],
       columns: [
@@ -799,7 +971,7 @@ export default function MedicalManagement({
         { header: "Date" },
         { header: "Amount (ETB)", align: "right" }
       ],
-      rows: medicalExpenses.map(m => [
+      rows: scopedMedicalExpenses.map(m => [
         m.id,
         m.employeeId,
         `${m.beneficiaryName} (${m.relationship})`,
@@ -811,7 +983,7 @@ export default function MedicalManagement({
       ]),
       totalsRow: [
         "TOTAL",
-        `${medicalExpenses.length} Claims`,
+        `${scopedMedicalExpenses.length} Claims`,
         "",
         "",
         "",
@@ -822,8 +994,66 @@ export default function MedicalManagement({
     };
   };
 
+  const { showSuccess: showToastSuccess, showError: showToastError } = useToast();
+
+  if (isUnauthorizedTarget) {
+    return (
+      <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 flex items-start gap-3 text-rose-800">
+        <Lock className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+        <div>
+          <h2 className="text-sm font-black">Access Restricted</h2>
+          <p className="text-xs font-semibold mt-1">{UNAUTHORIZED_EMPLOYEE_RECORD_MSG}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (isEmployee && !myEmployee) {
+    return (
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-8 text-center space-y-2 max-w-lg mx-auto my-8">
+        <AlertCircle className="h-8 w-8 text-amber-600 mx-auto" />
+        <h2 className="text-sm font-extrabold text-amber-950">Employee Record Not Linked</h2>
+        <p className="text-xs text-amber-800">{MISSING_EMPLOYEE_LINK_MSG}</p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
+      {syncError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Firestore Sync Notice</p>
+              <p className="text-[11px] mt-0.5">{FIRESTORE_SYNC_ERROR_MSG}</p>
+            </div>
+          </div>
+          {onRetrySync && (
+            <button
+              type="button"
+              disabled={retryingSync}
+              onClick={async () => {
+                setRetryingSync(true);
+                try {
+                  const ok = await onRetrySync();
+                  if (ok) {
+                    showToastSuccess("Records synchronized with Cloud Firestore.");
+                  } else {
+                    showToastError(FIRESTORE_SYNC_ERROR_MSG);
+                  }
+                } finally {
+                  setRetryingSync(false);
+                }
+              }}
+              className="px-3 py-1.5 bg-white border border-rose-300 text-rose-800 hover:bg-rose-100 rounded-lg font-bold text-[11px] flex items-center gap-1.5 shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${retryingSync ? "animate-spin" : ""}`} />
+              <span>{retryingSync ? "Retrying..." : "Retry Sync"}</span>
+            </button>
+          )}
+        </div>
+      )}
       {/* Top Banner Header */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -840,28 +1070,31 @@ export default function MedicalManagement({
 
         <div className="flex items-center gap-2">
           {!canCreate && !canEdit && !canDelete && (
-            <span className="bg-amber-100 text-amber-900 border border-amber-300 font-extrabold text-[10px] uppercase px-2.5 py-1 rounded-full flex items-center gap-1">
+            <span
+              title={!hasEmployeeLink ? MISSING_EMPLOYEE_LINK_MSG : INSUFFICIENT_PERMISSION_MSG}
+              className="bg-amber-100 text-amber-900 border border-amber-300 font-extrabold text-[10px] uppercase px-2.5 py-1 rounded-full flex items-center gap-1"
+            >
               <ShieldCheck className="h-3.5 w-3.5 text-amber-600" />
               <span>Read-Only Mode</span>
             </span>
           )}
-          {canCreate && (
-            <>
-              <button
-                onClick={() => handleOpenFamAdd()}
-                className="px-3 py-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 shadow-2xs"
-              >
-                <UserPlus className="h-3.5 w-3.5 text-sky-600" />
-                <span>Add Family Member</span>
-              </button>
-              <button
-                onClick={() => handleOpenClaimAdd()}
-                className="px-3.5 py-1.5 bg-primary-custom hover:opacity-95 text-white text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 shadow-2xs"
-              >
-                <Plus className="h-3.5 w-3.5 text-accent-custom" />
-                <span>Record Expense Claim</span>
-              </button>
-            </>
+          {canCreateFamily && (
+            <button
+              onClick={() => handleOpenFamAdd()}
+              className="px-3 py-1.5 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 shadow-2xs"
+            >
+              <UserPlus className="h-3.5 w-3.5 text-sky-600" />
+              <span>Add Family Member</span>
+            </button>
+          )}
+          {canCreateClaim && (
+            <button
+              onClick={() => handleOpenClaimAdd()}
+              className="px-3.5 py-1.5 bg-primary-custom hover:opacity-95 text-white text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 shadow-2xs"
+            >
+              <Plus className="h-3.5 w-3.5 text-accent-custom" />
+              <span>Record Expense Claim</span>
+            </button>
           )}
         </div>
       </div>
@@ -1060,7 +1293,7 @@ export default function MedicalManagement({
             </div>
 
             <div className="flex items-center gap-2 w-full md:w-auto justify-end">
-              {canCreate && (
+              {canCreateClaim && (
                 <button
                   onClick={handleOpenClaimAdd}
                   className="px-3.5 py-1.5 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 flex items-center gap-1"
@@ -1082,13 +1315,14 @@ export default function MedicalManagement({
                     <th className="px-4 py-3">Facility / Hospital</th>
                     <th className="px-4 py-3">Invoice # &amp; Date</th>
                     <th className="px-4 py-3 text-right">Amount (ETB)</th>
+                    <th className="px-4 py-3 text-center">Status</th>
                     <th className="px-4 py-3 text-center">Receipt</th>
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {medicalExpenses.filter(m => {
-                    if (!isRecordInScope(m.employeeId) && !(currentUser?.role === "Employee" && m.recordedBy === currentUser.email)) {
+                    if (!isRecordInScope(m.employeeId)) {
                       return false;
                     }
                     const matchSearch = 
@@ -1101,13 +1335,13 @@ export default function MedicalManagement({
                     return matchSearch && matchBen;
                   }).length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="p-8 text-center text-slate-400 font-medium">
+                      <td colSpan={9} className="p-8 text-center text-slate-400 font-medium">
                         No medical expense claims match the current filters.
                       </td>
                     </tr>
                   ) : (
                     medicalExpenses.filter(m => {
-                      if (!isRecordInScope(m.employeeId) && !(currentUser?.role === "Employee" && m.recordedBy === currentUser.email)) {
+                      if (!isRecordInScope(m.employeeId)) {
                         return false;
                       }
                       const matchSearch = 
@@ -1118,7 +1352,12 @@ export default function MedicalManagement({
                         m.invoiceNumber.toLowerCase().includes(claimSearchTerm.toLowerCase());
                       const matchBen = claimBeneficiaryFilter ? m.beneficiaryType === claimBeneficiaryFilter : true;
                       return matchSearch && matchBen;
-                    }).map(m => (
+                    }).map(m => {
+                      const claimSt = m.status || "Pending";
+                      const canEditThisClaim =
+                        canEditClaim &&
+                        (!isEmployee || (claimSt === "Pending" && m.employeeId === myEmployee?.employeeId));
+                      return (
                       <tr key={m.id} className="hover:bg-slate-50/50">
                         <td className="px-4 py-3">
                           <span className="font-bold text-slate-800 block">{m.employeeName}</span>
@@ -1144,6 +1383,19 @@ export default function MedicalManagement({
                           {m.amountETB.toLocaleString()} ETB
                         </td>
                         <td className="px-4 py-3 text-center">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            claimSt === "Approved"
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : claimSt === "Paid"
+                                ? "bg-sky-50 text-sky-700 border-sky-200"
+                                : claimSt === "Rejected"
+                                  ? "bg-rose-50 text-rose-700 border-rose-200"
+                                  : "bg-amber-50 text-amber-700 border-amber-200"
+                          }`}>
+                            {claimSt}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-center">
                           {m.supportingDocumentUrl ? (
                             <a
                               href={m.supportingDocumentUrl}
@@ -1159,9 +1411,9 @@ export default function MedicalManagement({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
-                          {(canEdit || canDelete) ? (
+                          {(canEditThisClaim || canDelete) ? (
                             <>
-                              {canEdit && (
+                              {canEditThisClaim && (
                                 <button
                                   onClick={() => handleOpenClaimEdit(m)}
                                   className="p-1 text-slate-400 hover:text-amber-600 hover:bg-slate-100 rounded"
@@ -1180,12 +1432,20 @@ export default function MedicalManagement({
                                 </button>
                               )}
                             </>
+                          ) : isEmployee && canEditClaim ? (
+                            <span
+                              title="Only Pending claims can be edited."
+                              className="text-[10px] text-slate-400 inline-flex items-center gap-1"
+                            >
+                              <Lock className="h-3 w-3" /> Locked
+                            </span>
                           ) : (
                             <span className="text-[10px] text-slate-400 italic">Read-Only</span>
                           )}
                         </td>
                       </tr>
-                    ))
+                    );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1237,7 +1497,7 @@ export default function MedicalManagement({
             </div>
 
             <div className="flex items-center gap-2 w-full md:w-auto justify-end">
-              {canCreate && (
+              {canCreateFamily && (
                 <button
                   onClick={() => handleOpenFamAdd()}
                   className="px-3.5 py-1.5 bg-primary-custom text-white text-xs font-bold rounded-lg hover:opacity-95 flex items-center gap-1"
@@ -1335,9 +1595,9 @@ export default function MedicalManagement({
                             {famExpenses.toLocaleString()} ETB
                           </td>
                           <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
-                            {(canEdit || canDelete) ? (
+                            {(canEditFamily || canDelete) ? (
                               <>
-                                {canEdit && (
+                                {canEditFamily && (
                                   <>
                                     <button
                                       onClick={() => handleOpenFamEdit(f)}
@@ -1368,8 +1628,8 @@ export default function MedicalManagement({
                                         ),
                                         confirmText: "Delete Member",
                                         variant: "danger",
-                                        onConfirm: () => {
-                                          const ok = onDeleteFamilyMember ? onDeleteFamilyMember(f.id) : false;
+                                        onConfirm: async () => {
+                                          const ok = onDeleteFamilyMember ? await onDeleteFamilyMember(f.id) : false;
                                           if (ok) {
                                             toast.showSuccess(`Removed family member ${f.fullName}.`, "Record Deleted");
                                           }
@@ -1597,7 +1857,7 @@ export default function MedicalManagement({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {medicalExpenses.map(m => (
+                    {scopedMedicalExpenses.map(m => (
                       <tr key={m.id} className="hover:bg-slate-50">
                         <td className="p-3 border-r font-bold text-primary-custom">{m.id}</td>
                         <td className="p-3 border-r font-semibold text-slate-800">{m.employeeId}</td>
@@ -1610,11 +1870,11 @@ export default function MedicalManagement({
                       </tr>
                     ))}
                   </tbody>
-                  {medicalExpenses.length > 0 && (
+                  {scopedMedicalExpenses.length > 0 && (
                     <tfoot>
                       <tr className="bg-slate-100 border-t-2 border-slate-300 font-extrabold text-slate-900">
-                        <td className="p-3 border-r" colSpan={7}>TOTAL ({medicalExpenses.length} Claims)</td>
-                        <td className="p-3 text-right">{medicalExpenses.reduce((s, m) => s + m.amountETB, 0).toLocaleString()} ETB</td>
+                        <td className="p-3 border-r" colSpan={7}>TOTAL ({scopedMedicalExpenses.length} Claims)</td>
+                        <td className="p-3 text-right">{scopedMedicalExpenses.reduce((s, m) => s + m.amountETB, 0).toLocaleString()} ETB</td>
                       </tr>
                     </tfoot>
                   )}
@@ -1654,6 +1914,7 @@ export default function MedicalManagement({
                   <select
                     data-field="claimEmpId"
                     value={claimEmpId}
+                    disabled={isEmployee}
                     onChange={(e) => {
                       setClaimEmpId(e.target.value);
                       clearClaimFieldError("claimEmpId");
@@ -1661,7 +1922,7 @@ export default function MedicalManagement({
                       const fams = familyMembers.filter(f => f.employeeId === e.target.value && f.status === "Active");
                       setClaimFamilyMemberId(fams[0]?.id || "");
                     }}
-                    className={fieldInputClass(!!claimFieldErrors.claimEmpId, "w-full px-3 py-1.5 border rounded-lg text-xs font-bold bg-white")}
+                    className={fieldInputClass(!!claimFieldErrors.claimEmpId, "w-full px-3 py-1.5 border rounded-lg text-xs font-bold bg-white disabled:bg-slate-100 disabled:text-slate-600")}
                   >
                     <option value="">-- Select Employee --</option>
                     {activeEmployees.map(e => (
@@ -1829,6 +2090,22 @@ export default function MedicalManagement({
                 </div>
               </div>
 
+              {canApprove && !isEmployee && (
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">Claim Review Status</label>
+                  <select
+                    value={claimStatus}
+                    onChange={(e) => setClaimStatus(e.target.value as MedicalClaimStatus)}
+                    className="w-full px-3 py-1.5 border rounded-lg text-xs font-bold bg-white"
+                  >
+                    <option value="Pending">Pending</option>
+                    <option value="Approved">Approved</option>
+                    <option value="Paid">Paid</option>
+                    <option value="Rejected">Rejected</option>
+                  </select>
+                </div>
+              )}
+
               {/* Overdraft Admin Bypass Option */}
               {claimBenType === "Family Member" && Number(claimAmount) > selectedEmpFamilyAllocationState.remaining && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 space-y-1">
@@ -1937,11 +2214,12 @@ export default function MedicalManagement({
                 <select
                   data-field="famEmpId"
                   value={famEmpId}
+                  disabled={isEmployee}
                   onChange={(e) => {
                     setFamEmpId(e.target.value);
                     clearFamFieldError("famEmpId");
                   }}
-                  className={fieldInputClass(!!famFieldErrors.famEmpId, "w-full px-3 py-1.5 border rounded-lg text-xs font-bold bg-white")}
+                  className={fieldInputClass(!!famFieldErrors.famEmpId, "w-full px-3 py-1.5 border rounded-lg text-xs font-bold bg-white disabled:bg-slate-100 disabled:text-slate-600")}
                 >
                   <option value="">-- Select Employee --</option>
                   {activeEmployees.map(e => (
@@ -2080,6 +2358,346 @@ export default function MedicalManagement({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================== */}
+      {/* SUBMENU: INSURANCE & WELFARE BENEFITS */}
+      {/* ========================================== */}
+      {activeSubTab === "insurance_welfare" && (
+        <div className="space-y-6 animate-in fade-in duration-200">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-2xs space-y-4">
+            <h2 className="text-sm font-extrabold text-slate-800 flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+              <span>Assigned Benefits &amp; Insurance Coverage</span>
+            </h2>
+            {employeeBenefits.filter((b) => isRecordInScope(b.employeeId)).length === 0 ? (
+              <p className="text-xs text-slate-400 py-4">
+                No individual benefit enrollments recorded yet. Standard company insurance and welfare plans appear below.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {employeeBenefits
+                  .filter((b) => isRecordInScope(b.employeeId))
+                  .map((ben) => (
+                    <div key={ben.id} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-slate-800">{ben.benefitName}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {ben.status}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600">{ben.entitlementSummary}</p>
+                      <p className="text-[10px] text-slate-400">
+                        Category: {ben.benefitCategory}
+                        {ben.provider ? ` • Provider: ${ben.provider}` : ""}
+                        {ben.coverageAmountETB ? ` • Coverage: ${ben.coverageAmountETB.toLocaleString()} ETB` : ""}
+                      </p>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 shadow-2xs">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                Corporate Insurance Plans
+              </h3>
+              {(companyConfig.benefitsPolicyConfig?.insurancePlans || []).length === 0 ? (
+                <p className="text-xs text-slate-400">No corporate insurance plans configured.</p>
+              ) : (
+                <div className="space-y-3">
+                  {companyConfig.benefitsPolicyConfig!.insurancePlans.map((plan) => (
+                    <div key={plan.id} className="p-3 bg-slate-50 border rounded-lg space-y-1">
+                      <div className="flex justify-between items-center text-xs font-bold text-slate-800">
+                        <span>{plan.name}</span>
+                        <span className="text-primary-custom">{plan.coverageAmountETB.toLocaleString()} ETB</span>
+                      </div>
+                      <p className="text-[11px] text-slate-600">{plan.description}</p>
+                      <p className="text-[10px] text-slate-400">Provider: {plan.provider} • Eligibility: {plan.eligibility}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 shadow-2xs">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                Staff Welfare Benefits
+              </h3>
+              {(companyConfig.benefitsPolicyConfig?.welfareBenefits || []).length === 0 ? (
+                <p className="text-xs text-slate-400">No welfare benefits configured.</p>
+              ) : (
+                <div className="space-y-3">
+                  {companyConfig.benefitsPolicyConfig!.welfareBenefits.map((w) => (
+                    <div key={w.id} className="p-3 bg-slate-50 border rounded-lg space-y-1">
+                      <div className="flex justify-between items-center text-xs font-bold text-slate-800">
+                        <span>{w.name}</span>
+                        <span className="text-emerald-700">{w.entitlement}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-600">{w.description}</p>
+                      <p className="text-[10px] text-slate-400">Category: {w.category}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================== */}
+      {/* SUBMENU: MEDICAL REIMBURSEMENT REQUEST (ESS) */}
+      {/* ========================================== */}
+      {activeSubTab === "reimbursement_request" && isEmployee && myEmployee && (
+        <div className="space-y-6 animate-in fade-in duration-200">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 max-w-3xl shadow-2xs">
+            <h2 className="text-sm font-extrabold text-slate-800">Submit Medical Reimbursement Request</h2>
+            <p className="text-xs text-slate-500">
+              Submitted requests are routed to Human Resources for verification and claim settlement.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!onSubmitHRRequest || !currentUser || reimbSubmitting) return;
+                if (!reimbService.trim() || !reimbFacility.trim() || !reimbInvoice.trim() || Number(reimbAmount) <= 0) {
+                  showToastError("Service, facility, invoice number, and valid positive amount are required.");
+                  return;
+                }
+                const famObj =
+                  reimbBeneficiaryType === "Family Member"
+                    ? familyMembers.find((f) => f.id === reimbFamilyId && f.employeeId === myEmployee.employeeId)
+                    : undefined;
+                if (reimbBeneficiaryType === "Family Member" && !famObj) {
+                  showToastError("Please select an active linked family member.");
+                  return;
+                }
+                setReimbSubmitting(true);
+                try {
+                  const nowStamp = new Date().toISOString().replace("T", " ").substring(0, 19);
+                  const req: HRRequest = {
+                    id: `HRQ_${Date.now()}`,
+                    employeeId: myEmployee.employeeId,
+                    employeeName: myEmployee.fullName,
+                    employeeEmail: myEmployee.email.trim().toLowerCase(),
+                    departmentId: myEmployee.departmentId,
+                    ownerUid: currentUser.id,
+                    requestType: "medical_reimbursement",
+                    category: "Medical Reimbursement Claim",
+                    subject: `Medical Reimbursement: ${reimbService.trim()} (${Number(reimbAmount).toLocaleString()} ETB)`,
+                    description:
+                      reimbNotes.trim() ||
+                      `Reimbursement request for ${reimbService.trim()} at ${reimbFacility.trim()} (Invoice ${reimbInvoice.trim()})`,
+                    medicalReimbursement: {
+                      beneficiaryType: reimbBeneficiaryType,
+                      familyMemberId: famObj?.id,
+                      beneficiaryName: famObj ? famObj.fullName : myEmployee.fullName,
+                      relationship: famObj ? famObj.relationship : "Self",
+                      medicalService: reimbService.trim(),
+                      facilityName: reimbFacility.trim(),
+                      expenseDate: reimbDate,
+                      invoiceNumber: reimbInvoice.trim(),
+                      amountETB: Number(reimbAmount),
+                      supportingDocumentUrl: reimbReceiptUrl || undefined,
+                    },
+                    status: "Pending",
+                    submittedDate: nowStamp,
+                    updatedDate: nowStamp,
+                  };
+                  const ok = await onSubmitHRRequest(req);
+                  if (ok) {
+                    showToastSuccess("Medical reimbursement request submitted to HR.");
+                    setReimbService("");
+                    setReimbFacility("");
+                    setReimbInvoice("");
+                    setReimbAmount("");
+                    setReimbNotes("");
+                    setReimbReceiptUrl("");
+                  }
+                } finally {
+                  setReimbSubmitting(false);
+                }
+              }}
+              className="space-y-4 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Beneficiary Type</label>
+                  <select
+                    value={reimbBeneficiaryType}
+                    onChange={(e) => setReimbBeneficiaryType(e.target.value as any)}
+                    className="w-full px-3 py-2 border rounded-lg bg-white"
+                  >
+                    <option value="Employee">Employee (Self)</option>
+                    <option value="Family Member">Registered Family Member</option>
+                  </select>
+                </div>
+                {reimbBeneficiaryType === "Family Member" && (
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Family Member *</label>
+                    <select
+                      value={reimbFamilyId}
+                      onChange={(e) => setReimbFamilyId(e.target.value)}
+                      className="w-full px-3 py-2 border rounded-lg bg-white"
+                    >
+                      <option value="">-- Select Family Member --</option>
+                      {familyMembers
+                        .filter((f) => f.employeeId === myEmployee.employeeId && f.status === "Active")
+                        .map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.fullName} ({f.relationship})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Medical Service / Treatment *</label>
+                  <input
+                    type="text"
+                    value={reimbService}
+                    onChange={(e) => setReimbService(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 border rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Hospital / Clinic *</label>
+                  <input
+                    type="text"
+                    value={reimbFacility}
+                    onChange={(e) => setReimbFacility(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 border rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Expense Date *</label>
+                  <input
+                    type="date"
+                    value={reimbDate}
+                    onChange={(e) => setReimbDate(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 border rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Invoice / Receipt # *</label>
+                  <input
+                    type="text"
+                    value={reimbInvoice}
+                    onChange={(e) => setReimbInvoice(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 border rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Amount (ETB) *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="0.01"
+                    value={reimbAmount}
+                    onChange={(e) => setReimbAmount(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 border rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Supporting Receipt Upload (Optional)</label>
+                <input
+                  type="file"
+                  accept=".pdf,image/*"
+                  disabled={reimbUploading}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const check = validateDocumentUpload(file, { maxSizeMB: 10 });
+                    if (!check.valid) {
+                      showToastError(check.error || "Invalid receipt file.");
+                      return;
+                    }
+                    setReimbUploading(true);
+                    try {
+                      const cleanId = myEmployee.employeeId.replace(/[^a-zA-Z0-9_\-]/g, "_");
+                      const uploaded = await uploadFileToStorage(`medical_receipts/${cleanId}`, file);
+                      setReimbReceiptUrl(uploaded.url);
+                      showToastSuccess("Receipt uploaded.");
+                    } catch (err: any) {
+                      showToastError(err?.message || "Could not upload receipt.");
+                    } finally {
+                      setReimbUploading(false);
+                    }
+                  }}
+                  className="text-xs"
+                />
+                {reimbReceiptUrl && (
+                  <p className="text-[11px] text-emerald-700 font-semibold mt-1">Receipt attached successfully.</p>
+                )}
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Additional Remarks</label>
+                <textarea
+                  rows={2}
+                  value={reimbNotes}
+                  onChange={(e) => setReimbNotes(e.target.value)}
+                  className="w-full px-3 py-2 border rounded-lg"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={reimbSubmitting || reimbUploading}
+                className="px-4 py-2 bg-primary-custom hover:opacity-95 text-white rounded-lg font-bold inline-flex items-center gap-1.5"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>{reimbSubmitting ? "Submitting..." : "Submit Reimbursement Request"}</span>
+              </button>
+            </form>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3 shadow-2xs">
+            <h3 className="text-sm font-extrabold text-slate-800">My Medical Reimbursement Requests</h3>
+            {hrRequests.filter(
+              (r) => r.requestType === "medical_reimbursement" && r.employeeId === myEmployee.employeeId
+            ).length === 0 ? (
+              <p className="text-xs text-slate-400">No medical reimbursement requests submitted yet.</p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {hrRequests
+                  .filter((r) => r.requestType === "medical_reimbursement" && r.employeeId === myEmployee.employeeId)
+                  .map((r) => (
+                    <div key={r.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div>
+                        <p className="font-bold text-slate-800">{r.subject}</p>
+                        <p className="text-[11px] text-slate-500">Submitted: {r.submittedDate}</p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold self-start sm:self-center ${
+                          r.status === "Approved"
+                            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                            : r.status === "Rejected"
+                            ? "bg-rose-50 text-rose-700 border border-rose-200"
+                            : "bg-amber-50 text-amber-700 border border-amber-200"
+                        }`}
+                      >
+                        {r.status}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
         </div>
       )}

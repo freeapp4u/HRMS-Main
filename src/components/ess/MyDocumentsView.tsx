@@ -16,6 +16,7 @@ interface MyDocumentsViewProps {
   permissions?: ModulePermission;
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
+  syncError?: string | null;
 }
 
 const SUBTABS: { id: string; label: string; category: ESSDocumentCategory; icon: any }[] = [
@@ -32,6 +33,7 @@ export default function MyDocumentsView({
   permissions,
   initialSubTab,
   requestedEmployeeId,
+  syncError = null,
 }: MyDocumentsViewProps) {
   const canExport = permissions ? permissions.actions.export : true;
 
@@ -79,10 +81,18 @@ export default function MyDocumentsView({
 
   if (!myEmployee) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
-        <AlertCircle className="h-8 w-8 text-amber-500 mx-auto" />
-        <h2 className="text-sm font-bold text-slate-800">Personal Documents Unavailable</h2>
-        <p className="text-xs text-slate-500">Your account is not linked to an active Employee Master record.</p>
+      <div className="space-y-4">
+        {syncError && (
+          <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{syncError}</span>
+          </div>
+        )}
+        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+          <AlertCircle className="h-8 w-8 text-amber-500 mx-auto" />
+          <h2 className="text-sm font-bold text-slate-800">Personal Documents Unavailable</h2>
+          <p className="text-xs text-slate-500">Your account is not linked to an active Employee Master record.</p>
+        </div>
       </div>
     );
   }
@@ -95,6 +105,12 @@ export default function MyDocumentsView({
 
   return (
     <div className="space-y-6">
+      {syncError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
         <div>
           <h1 className="text-lg font-extrabold text-slate-800">My Documents</h1>

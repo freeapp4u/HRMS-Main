@@ -37,7 +37,8 @@ import {
   validateBulkSalaryUpdateForm,
   validateDocumentUpload,
   buildValidationResult,
-  focusFirstInvalidField
+  focusFirstInvalidField,
+  sanitizeEmployeeDocId
 } from "../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "./ui/FormFeedback";
 import { useToast, ConfirmDialog } from "./ui/ToastProvider";
@@ -678,7 +679,7 @@ export default function PayrollManagement({
       };
 
       const newStruct: EmployeeSalaryStructure = {
-        id: existing ? existing.id : `SS_${selectedEmpForSetup.employeeId}`,
+        id: existing ? existing.id : `SS_${sanitizeEmployeeDocId(selectedEmpForSetup.employeeId)}`,
         employeeId: selectedEmpForSetup.employeeId,
         basicSalary: Number(structBasic),
         salaryGrade: structGrade.trim(),
@@ -819,7 +820,7 @@ export default function PayrollManagement({
       // Default structure fallback if not explicitly configured
       if (!struct) {
         struct = {
-          id: `SS_AUTO_${emp.employeeId}`,
+          id: `SS_AUTO_${sanitizeEmployeeDocId(emp.employeeId)}`,
           employeeId: emp.employeeId,
           basicSalary: 30000,
           positionAllowance: 4000,
@@ -954,7 +955,7 @@ export default function PayrollManagement({
       const dept = departments.find(d => d.id === r.departmentId);
 
       return {
-        id: `PS_${selectedPeriod.id}_${r.employeeId}`,
+        id: `PS_${selectedPeriod.id}_${sanitizeEmployeeDocId(r.employeeId)}`,
         payslipRefNo: `SLIP-${selectedPeriod.id.replace("PP_", "")}-${r.employeeId}`,
         payrollPeriodId: selectedPeriod.id,
         payrollPeriodName: selectedPeriod.periodName,
@@ -1038,7 +1039,8 @@ export default function PayrollManagement({
 
   const handleSendSinglePayslipEmail = (ps: Payslip) => {
     const emp = employees.find(e => e.employeeId === ps.employeeId);
-    const targetEmail = emp?.email || `${ps.employeeId.toLowerCase()}@ethiopianre.com`;
+    const safeEmpId = sanitizeEmployeeDocId(ps.employeeId);
+    const targetEmail = emp?.email || `${safeEmpId.toLowerCase()}@ethiopianre.com`;
 
     const result = sendSystemEmail({
       recipientEmployeeId: ps.employeeId,
@@ -1054,7 +1056,7 @@ export default function PayrollManagement({
     }
 
     const logItem: PayslipDistributionLog = {
-      id: `LOG_MAIL_${Date.now()}_${ps.employeeId}`,
+      id: `LOG_MAIL_${Date.now()}_${safeEmpId}`,
       employeeId: ps.employeeId,
       employeeName: ps.employeeName,
       recipientEmail: targetEmail,
@@ -1090,7 +1092,8 @@ export default function PayrollManagement({
 
     periodPayslips.forEach(ps => {
       const emp = employees.find(e => e.employeeId === ps.employeeId);
-      const targetEmail = emp?.email || `${ps.employeeId.toLowerCase()}@ethiopianre.com`;
+      const safeEmpId = sanitizeEmployeeDocId(ps.employeeId);
+      const targetEmail = emp?.email || `${safeEmpId.toLowerCase()}@ethiopianre.com`;
 
       const result = sendSystemEmail({
         recipientEmployeeId: ps.employeeId,
@@ -1106,7 +1109,7 @@ export default function PayrollManagement({
       else sentCount++;
 
       newDistributionLogs.push({
-        id: `LOG_MAIL_${Date.now()}_${ps.employeeId}`,
+        id: `LOG_MAIL_${Date.now()}_${safeEmpId}`,
         employeeId: ps.employeeId,
         employeeName: ps.employeeName,
         recipientEmail: targetEmail,

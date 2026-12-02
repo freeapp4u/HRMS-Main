@@ -13,7 +13,15 @@ import {
 } from "lucide-react";
 import { useToast, ConfirmDialog } from "./ui/ToastProvider";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "./ui/FormFeedback";
-import { validateEmployeeForm, focusFirstInvalidField } from "../utils/validation";
+import {
+  validateEmployeeForm,
+  focusFirstInvalidField,
+  isValidOfficialEmployeeId,
+  sanitizeEmployeeDocId,
+  findEmployeeIdCollision,
+  isValidEmail,
+  isAuthorizedCompanyEmail,
+} from "../utils/validation";
 
 interface ParsedImportRow {
   rowIndex: number;
@@ -60,11 +68,12 @@ interface EmployeesProps {
   permissions?: ModulePermission;
   rolePermissions?: RolePermissions;
   driveAssociations?: DriveAssociation[];
-  onAddEmployee: (emp: Employee) => boolean;
+  onAddEmployee: (emp: Employee) => Promise<boolean> | boolean;
   onAddEmployeesBulk?: (emps: Employee[]) => Promise<{ successCount: number; failCount: number; failedErrors: string[] }>;
   onUpdateEmployee: (emp: Employee) => void;
+  onReassignEmployeeId?: (oldEmpId: string, newEmpId: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteEmployee?: (id: string) => boolean;
-  onAddFamilyMember?: (fm: FamilyMember) => boolean;
+  onAddFamilyMember?: (fm: FamilyMember) => Promise<boolean> | boolean;
   onLogAction: (module: string, action: string, record: string, details: string) => void;
 }
 
@@ -82,6 +91,7 @@ export default function Employees({
   onAddEmployee,
   onAddEmployeesBulk,
   onUpdateEmployee,
+  onReassignEmployeeId,
   onDeleteEmployee,
   onAddFamilyMember,
   onLogAction
@@ -136,26 +146,15 @@ export default function Employees({
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [selectedEmployee, setSelectedEmployee] = useState<Employee | null>(null);
 
-  // Drive File Associations State
-  const [driveAssocs, setDriveAssocs] = useState<any[]>([]);
+  // Drive File Associations State (Firestore-backed via driveAssociations prop)
+  const [driveAssocs, setDriveAssocs] = useState<DriveAssociation[]>([]);
   React.useEffect(() => {
-    if (detailModalOpen && selectedEmployee) {
-      if (driveAssociations) {
-        setDriveAssocs(
-          driveAssociations.filter(a => a.targetType === "Employee" && a.targetId === selectedEmployee.employeeId)
-        );
-        return;
-      }
-      const saved = localStorage.getItem("ethiore_drive_associations") || localStorage.getItem("drive_associations");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          const filtered = parsed.filter((a: any) => a.targetType === "Employee" && a.targetId === selectedEmployee.employeeId);
-          setDriveAssocs(filtered);
-        } catch (err) {
-          console.error(err);
-        }
-      }
+    if (detailModalOpen && selectedEmployee && driveAssociations) {
+      setDriveAssocs(
+        driveAssociations.filter(
+          (a) => a.targetType === "Employee" && a.targetId === selectedEmployee.employeeId
+        )
+      );
     } else {
       setDriveAssocs([]);
     }
@@ -191,6 +190,11 @@ export default function Employees({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmDeleteEmp, setConfirmDeleteEmp] = useState<Employee | null>(null);
+  const [reassignModalOpen, setReassignModalOpen] = useState(false);
+  const [reassignNewId, setReassignNewId] = useState("");
+  const [reassignReason, setReassignReason] = useState("");
+  const [reassignError, setReassignError] = useState("");
+  const [isReassigning, setIsReassigning] = useState(false);
 
   // Get only active departments for enrollment dropdown
   const activeDepartments = departments.filter(d => d.status === "Active");
@@ -241,10 +245,8 @@ export default function Employees({
 
   const handleOpenAdd = () => {
     resetForm();
-    // Auto-generate employee ID
-    const nextId = employees.length + 1;
-    const paddedId = `EMP${nextId.toString().padStart(3, "0")}`;
-    setEmployeeId(paddedId);
+    // Official Employee ID must be manually entered by HR (never auto-generated)
+    setEmployeeId("");
     setAddModalOpen(true);
   };
 
@@ -317,8 +319,9 @@ export default function Employees({
     }
     setPhotoUploading(true);
     try {
-      const targetId = (employeeId || selectedEmployee?.employeeId || `EMP_${Date.now()}`).trim().toUpperCase();
-      const uploaded = await uploadFileToStorage(`employee_photos/${targetId}`, file);
+      const rawTargetId = (employeeId || selectedEmployee?.employeeId || `EMP_${Date.now()}`).trim();
+      const safeFolderId = sanitizeEmployeeDocId(rawTargetId) || `EMP_${Date.now()}`;
+      const uploaded = await uploadFileToStorage(`employee_photos/${safeFolderId}`, file);
       setPhotoUrl(uploaded.url);
       showSuccess("Employee photograph uploaded successfully.");
     } catch (err: any) {
@@ -346,7 +349,7 @@ export default function Employees({
     setDetailModalOpen(true);
   };
 
-  const handleAddSubmit = (e: React.FormEvent) => {
+  const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError("");
@@ -386,7 +389,7 @@ export default function Employees({
     setIsSubmitting(true);
 
     const newEmp: Employee = {
-      employeeId: employeeId.trim().toUpperCase(),
+      employeeId: employeeId.trim(),
       firstName: firstName.trim(),
       middleName: middleName.trim(),
       lastName: lastName.trim(),
@@ -416,7 +419,7 @@ export default function Employees({
       updatedBy: currentUser?.email || "system@ethiopianre.com"
     };
 
-    const success = onAddEmployee(newEmp);
+    const success = await Promise.resolve(onAddEmployee(newEmp));
     if (success) {
       setFormSuccess("Employee registered successfully!");
       showSuccess(`Employee ${newEmp.fullName} (${newEmp.employeeId}) enrolled.`);
@@ -433,7 +436,11 @@ export default function Employees({
       }, 700);
     } else {
       setIsSubmitting(false);
-      setFormError("This employee already exists or could not be saved. Verify Employee ID uniqueness.");
+      setFieldErrors(p => ({
+        ...p,
+        employeeId: "This Employee ID or email already exists or could not be saved. Verify uniqueness.",
+      }));
+      setFormError("Duplicate Employee ID, email, or database constraint failed. Verify uniqueness before saving.");
       showError("Could not enroll employee. Duplicate ID or database constraint failed.");
     }
   };
@@ -612,6 +619,8 @@ export default function Employees({
 
       const parsed: ParsedImportRow[] = [];
       const seenEmpIdsInCsv = new Set<string>();
+      const seenDocIdsInCsv = new Set<string>();
+      const seenEmailsInCsv = new Set<string>();
       let dupCount = 0;
 
       dataLines.forEach((row, idx) => {
@@ -622,8 +631,8 @@ export default function Employees({
           raw[hName] = row[colIdx] ? row[colIdx].trim() : "";
         });
 
-        // Extract key fields with fallback aliases
-        const empId = (raw["employeeid"] || raw["id"] || raw["empid"] || "").toUpperCase();
+        // Extract key fields with fallback aliases — preserve exact HR Employee ID formatting
+        const empId = (raw["employeeid"] || raw["id"] || raw["empid"] || "").trim();
         const fName = raw["firstname"] || raw["first"] || raw["name"] || "";
         const mName = raw["middlename"] || raw["middle"] || "";
         const lName = raw["lastname"] || raw["last"] || "";
@@ -640,27 +649,55 @@ export default function Employees({
 
         const rowErrors: string[] = [];
 
-        // 1. Mandatory Employee ID
+        // 1. Mandatory Official Employee ID (no auto-generation, exact format preserved)
         if (!empId) {
           rowErrors.push("EmployeeID is mandatory and missing.");
+        } else if (!isValidOfficialEmployeeId(empId)) {
+          rowErrors.push(`Invalid EmployeeID '${empId}'. Use 1–64 chars (letters, numbers, '/', '-', '_', '.').`);
         } else {
           // Check for sample placeholder record
-          if (empId === "EMP999") {
+          if (empId.toUpperCase() === "EMP999") {
             rowErrors.push("Sample placeholder row (EMP999) must be removed before actual import.");
           }
-          // Uniqueness check within CSV
-          if (seenEmpIdsInCsv.has(empId)) {
+          const empIdLower = empId.toLowerCase();
+          const empDocKey = sanitizeEmployeeDocId(empId).toLowerCase();
+          // Uniqueness check within CSV (case-insensitive)
+          if (seenEmpIdsInCsv.has(empIdLower)) {
             rowErrors.push(`Duplicate EmployeeID '${empId}' within uploaded CSV file.`);
             dupCount++;
+          } else if (seenDocIdsInCsv.has(empDocKey)) {
+            rowErrors.push(`EmployeeID '${empId}' collides with another ID in this CSV storage key.`);
+            dupCount++;
           } else {
-            seenEmpIdsInCsv.add(empId);
+            seenEmpIdsInCsv.add(empIdLower);
+            seenDocIdsInCsv.add(empDocKey);
           }
 
-          // Uniqueness check against existing system records
-          const existsInSystem = employees.some(e => e.employeeId.toUpperCase() === empId);
-          if (existsInSystem) {
+          // Uniqueness check against existing system records (case-insensitive + storage key collision)
+          const { duplicateId, docIdCollision } = findEmployeeIdCollision(empId, employees);
+          if (duplicateId) {
             rowErrors.push(`EmployeeID '${empId}' is already registered in existing Employee Master.`);
             dupCount++;
+          } else if (docIdCollision) {
+            rowErrors.push(`EmployeeID '${empId}' collides with existing '${docIdCollision.employeeId}'.`);
+            dupCount++;
+          }
+        }
+
+        // 1b. Work Email Uniqueness & Format
+        const normEmailVal = normalizeEmail(emailInput);
+        if (!normEmailVal) {
+          rowErrors.push("Official company Email is required.");
+        } else if (!isValidEmail(normEmailVal) || !isAuthorizedCompanyEmail(normEmailVal)) {
+          rowErrors.push(`Email '${emailInput}' must be a valid @ethiopianre.com (or authorized) email.`);
+        } else {
+          if (seenEmailsInCsv.has(normEmailVal)) {
+            rowErrors.push(`Duplicate Email '${normEmailVal}' within uploaded CSV file.`);
+          } else {
+            seenEmailsInCsv.add(normEmailVal);
+          }
+          if (employees.some(e => normalizeEmail(e.email) === normEmailVal)) {
+            rowErrors.push(`Email '${normEmailVal}' is already assigned to an existing employee.`);
           }
         }
 
@@ -810,7 +847,7 @@ export default function Employees({
       errorsList = result.failedErrors;
     } else {
       for (const emp of validEmps) {
-        const ok = onAddEmployee(emp);
+        const ok = await Promise.resolve(onAddEmployee(emp));
         if (ok) {
           success++;
         } else {
@@ -923,10 +960,7 @@ export default function Employees({
   };
 
   if (currentUser?.role === "Employee") {
-    const myEmp = employees.find(e => 
-      e.email.toLowerCase() === currentUser.email.toLowerCase() || 
-      (currentUser.employeeId && e.employeeId === currentUser.employeeId)
-    );
+    const myEmp = resolveOwnEmployeeRecord(currentUser, employees);
 
     if (!myEmp) {
       return (
@@ -1315,6 +1349,9 @@ export default function Employees({
                     <input
                       data-field="employeeId"
                       type="text"
+                      placeholder="e.g. ER/0029"
+                      autoComplete="off"
+                      spellCheck={false}
                       value={employeeId}
                       onChange={(e) => {
                         setEmployeeId(e.target.value);
@@ -1322,6 +1359,7 @@ export default function Employees({
                       }}
                       className={fieldInputClass(Boolean(fieldErrors.employeeId), "w-full px-3 py-2 border rounded-lg text-xs font-bold ring-primary-custom")}
                     />
+                    <p className="text-[10px] text-slate-500">Enter official HR ID verbatim (e.g. ER/0029, 0041).</p>
                     <FormFieldError error={fieldErrors.employeeId} />
                   </div>
                   <div className="space-y-1">
@@ -1687,6 +1725,27 @@ export default function Employees({
               {/* Section 1 */}
               <div className="space-y-4">
                 <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b pb-1">1. Identity &amp; Bio</p>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Official Employee ID (Immutable)</span>
+                    <span className="text-sm font-black text-primary-custom">{employeeId}</span>
+                    <span className="text-[10px] text-slate-500 block">Permanent ownership key across all HR, payroll, leave, and self-service records.</span>
+                  </div>
+                  {currentUser?.role === "Administrator" && onReassignEmployeeId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReassignNewId("");
+                        setReassignReason("");
+                        setReassignError("");
+                        setReassignModalOpen(true);
+                      }}
+                      className="px-3 py-1.5 text-[11px] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg shrink-0"
+                    >
+                      Reassign Official ID
+                    </button>
+                  )}
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="block text-xs font-bold text-slate-700">Gender <span className="text-rose-500">*</span></label>
@@ -2593,6 +2652,103 @@ export default function Employees({
         onConfirm={executeDeleteEmployee}
         onCancel={() => setConfirmDeleteEmp(null)}
       />
+
+      {reassignModalOpen && selectedEmployee && onReassignEmployeeId && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
+            <div className="bg-amber-700 text-white px-5 py-3.5 flex items-center justify-between">
+              <h4 className="font-extrabold text-xs uppercase tracking-wider">Audited Employee ID Reassignment</h4>
+              <button
+                type="button"
+                onClick={() => setReassignModalOpen(false)}
+                className="text-white/80 hover:text-white rounded-full p-1"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-slate-600 leading-relaxed">
+                Reassigning official Employee ID for <strong>{selectedEmployee.fullName}</strong> (current ID:{" "}
+                <code className="font-bold text-primary-custom">{selectedEmployee.employeeId}</code>) migrates linked records and writes a permanent audit log entry.
+              </p>
+              {reassignError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg font-semibold">
+                  {reassignError}
+                </div>
+              )}
+              <div className="space-y-1">
+                <label className="block font-bold text-slate-700">New Official Employee ID <span className="text-rose-500">*</span></label>
+                <input
+                  type="text"
+                  placeholder="e.g. ER/0029"
+                  value={reassignNewId}
+                  onChange={(e) => setReassignNewId(e.target.value)}
+                  className="w-full px-3 py-2 border rounded-lg font-bold"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block font-bold text-slate-700">Administrative Reason (Audit Log) <span className="text-rose-500">*</span></label>
+                <textarea
+                  rows={2}
+                  placeholder="Specify official HR memo / correction reason..."
+                  value={reassignReason}
+                  onChange={(e) => setReassignReason(e.target.value)}
+                  className="w-full px-3 py-2 border rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t">
+                <button
+                  type="button"
+                  onClick={() => setReassignModalOpen(false)}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isReassigning}
+                  onClick={async () => {
+                    const cleanNew = reassignNewId.trim();
+                    const cleanReason = reassignReason.trim();
+                    if (!cleanNew) {
+                      setReassignError("New Official Employee ID is required.");
+                      return;
+                    }
+                    if (!isValidOfficialEmployeeId(cleanNew)) {
+                      setReassignError("Invalid Employee ID format. Use letters, numbers, '/', '-', '_' or '.' without spaces.");
+                      return;
+                    }
+                    const { duplicateId, docIdCollision } = findEmployeeIdCollision(cleanNew, employees, selectedEmployee.employeeId);
+                    if (duplicateId || docIdCollision) {
+                      setReassignError(`Employee ID "${cleanNew}" conflicts with an existing employee record.`);
+                      return;
+                    }
+                    if (cleanReason.length < 5) {
+                      setReassignError("Please enter a clear administrative reason (at least 5 characters).");
+                      return;
+                    }
+                    setReassignError("");
+                    setIsReassigning(true);
+                    const res = await onReassignEmployeeId(selectedEmployee.employeeId, cleanNew, cleanReason);
+                    setIsReassigning(false);
+                    if (res.ok) {
+                      showSuccess(`Employee ID reassigned from ${selectedEmployee.employeeId} to ${cleanNew}.`);
+                      setEmployeeId(cleanNew);
+                      setSelectedEmployee(prev => prev ? { ...prev, employeeId: cleanNew } : prev);
+                      setReassignModalOpen(false);
+                    } else {
+                      setReassignError(res.error || "Could not reassign Employee ID.");
+                    }
+                  }}
+                  className="px-4 py-1.5 text-xs font-extrabold text-white bg-amber-700 hover:bg-amber-800 rounded-lg disabled:opacity-50"
+                >
+                  {isReassigning ? "Updating..." : "Confirm Reassignment"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

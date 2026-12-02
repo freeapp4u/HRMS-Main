@@ -33,7 +33,11 @@ service firebase.storage {
     function isOwnEmployeeFolder(employeeId) {
       return isSignedIn() &&
         firestore.exists(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)) &&
-        firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.employeeId == employeeId;
+        firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.employeeId is string &&
+        (
+          firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.employeeId == employeeId ||
+          firestore.get(/databases/ai-studio-ethiorehrms-c2e9c48f-f584-4674-aafe-ec9458ba3e0c/documents/users/$(request.auth.uid)).data.employeeId.replace('[^a-zA-Z0-9_\\-]', '_') == employeeId
+        );
     }
 
     function isWithinSizeLimit() {

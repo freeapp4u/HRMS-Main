@@ -367,6 +367,51 @@ export function validatePasswordChangeForm(input: {
 // Employee Master Validation
 // ======================================================
 
+export function sanitizeEmployeeDocId(employeeId: string): string {
+  return (employeeId || "").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+}
+
+export function isValidOfficialEmployeeId(rawId: string): boolean {
+  const trimmed = (rawId || "").trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  if (/\s/.test(trimmed)) return false;
+  if (trimmed.includes("..") || trimmed.includes("//")) return false;
+  if (/^[/.\-]|[/.\-]$/.test(trimmed)) return false;
+  return /^[a-zA-Z0-9/_.\-]+$/.test(trimmed);
+}
+
+export function findEmployeeIdCollision(
+  rawId: string,
+  existingEmployees: Employee[],
+  excludeEmployeeId?: string
+): { duplicateId?: Employee; docIdCollision?: Employee } {
+  const trimmed = (rawId || "").trim();
+  if (!trimmed) return {};
+  const normLower = trimmed.toLowerCase();
+  const cleanNewDocId = sanitizeEmployeeDocId(trimmed).toLowerCase();
+  const excludeLower = (excludeEmployeeId || "").trim().toLowerCase();
+
+  let duplicateId: Employee | undefined;
+  let docIdCollision: Employee | undefined;
+
+  for (const emp of existingEmployees) {
+    const existingRaw = (emp.employeeId || "").trim();
+    if (!existingRaw) continue;
+    const existingLower = existingRaw.toLowerCase();
+    if (excludeLower && existingLower === excludeLower) continue;
+
+    if (existingLower === normLower) {
+      duplicateId = emp;
+      break;
+    }
+    if (!docIdCollision && sanitizeEmployeeDocId(existingRaw).toLowerCase() === cleanNewDocId) {
+      docIdCollision = emp;
+    }
+  }
+
+  return { duplicateId, docIdCollision };
+}
+
 export function validateEmployeeForm(
   input: {
     employeeId: string;
@@ -395,11 +440,17 @@ export function validateEmployeeForm(
 
   if (mode === "add") {
     if (!empId) {
-      errors.employeeId = "Employee ID is required.";
-    } else if (!/^[a-zA-Z0-9_-]{2,32}$/.test(empId)) {
-      errors.employeeId = "Employee ID must be 2–32 characters (letters, numbers, '-' or '_').";
-    } else if (existingEmployees.some((e) => e.employeeId.trim().toLowerCase() === empId.toLowerCase())) {
-      errors.employeeId = "This employee already exists. Please use a unique Employee ID.";
+      errors.employeeId = "Employee ID is required. Please enter the official HR-assigned Employee ID (e.g., ER/0029).";
+    } else if (!isValidOfficialEmployeeId(empId)) {
+      errors.employeeId =
+        "Employee ID must be 1–64 characters containing letters, numbers, '/', '-', '_' or '.' without spaces.";
+    } else {
+      const { duplicateId, docIdCollision } = findEmployeeIdCollision(empId, existingEmployees);
+      if (duplicateId) {
+        errors.employeeId = `Employee ID "${empId}" already exists (${duplicateId.fullName}). Please enter a unique Employee ID.`;
+      } else if (docIdCollision) {
+        errors.employeeId = `Employee ID "${empId}" conflicts with existing record "${docIdCollision.employeeId}" in database storage key.`;
+      }
     }
   }
 

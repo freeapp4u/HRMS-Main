@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { User, EmployeeNotification, ModulePermission } from "../../types";
-import { Bell, Megaphone, CheckCheck, Send, FileText } from "lucide-react";
+import { Bell, Megaphone, CheckCheck, Send, FileText, AlertCircle } from "lucide-react";
 import { validateAnnouncementForm, focusFirstInvalidField } from "../../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "../ui/FormFeedback";
 import { useToast } from "../ui/ToastProvider";
@@ -10,6 +10,7 @@ interface NotificationsViewProps {
   notifications: EmployeeNotification[];
   permissions?: ModulePermission;
   initialSubTab?: string;
+  syncError?: string | null;
   onMarkRead: (notificationId: string) => void;
   onPublishAnnouncement?: (announcement: EmployeeNotification) => Promise<boolean> | boolean;
   onNavigateToModule?: (moduleRoute: string) => void;
@@ -20,6 +21,7 @@ export default function NotificationsView({
   notifications,
   permissions,
   initialSubTab,
+  syncError = null,
   onMarkRead,
   onPublishAnnouncement,
   onNavigateToModule,
@@ -123,6 +125,12 @@ export default function NotificationsView({
 
   return (
     <div className="space-y-6">
+      {syncError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
         <div>
           <h1 className="text-lg font-extrabold text-slate-800">Notifications</h1>

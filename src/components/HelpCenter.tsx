@@ -189,7 +189,7 @@ export default function HelpCenter({ onClose, companyName, logoUrl }: HelpCenter
                 <div className="space-y-2 text-xs text-slate-600">
                   <p className="font-semibold text-sm text-slate-800">Data Integrity Guidelines:</p>
                   <ul className="list-disc list-inside space-y-1">
-                    <li><strong>Employee ID:</strong> Must be completely unique (e.g., EMP001, EMP002).</li>
+                    <li><strong>Employee ID:</strong> Must be manually entered by HR using the official company ID format (e.g., ER/0029, 0041, EMP001) and must be completely unique across all employees.</li>
                     <li><strong>Historical Preservation:</strong> To avoid breaking previous attendance logs or leave history, do not delete employees. Instead, set their status to <strong>Inactive</strong> to archive them.</li>
                     <li><strong>Filtering &amp; Search:</strong> Instantly filter by active status, search names, or query by departments.</li>
                   </ul>

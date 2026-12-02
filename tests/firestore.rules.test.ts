@@ -263,7 +263,7 @@ async function runEmulatorTests() {
     await assertFails(setDoc(doc(hrDb, "roles", "Employee"), { id: "Employee" }));
     await assertFails(setDoc(doc(hrDb, "config", "company_config"), { id: "company_config" }));
 
-    // 5. Employee EMP001 reading own ESS records -> ALLOW
+    // 5. Employee EMP001 reading & submitting own ESS records -> ALLOW
     await assertSucceeds(getDoc(doc(emp1Db, "employees", "EMP001")));
     await assertSucceeds(getDoc(doc(emp1Db, "attendance", "ATT001")));
     await assertSucceeds(getDoc(doc(emp1Db, "leaves", "LV001")));
@@ -274,6 +274,49 @@ async function runEmulatorTests() {
       getDocs(query(collection(emp1Db, "drive_associations"), where("targetType", "==", "Employee"), where("targetId", "==", "EMP001")))
     );
     await assertSucceeds(setDoc(doc(emp1Db, "hr_requests", "REQ_001"), baseHRRequest));
+    await assertSucceeds(
+      setDoc(doc(emp1Db, "family_members", "FAM_OWN_001"), {
+        id: "FAM_OWN_001",
+        employeeId: "EMP001",
+        employeeEmail: "emp1@ethiopianre.com",
+        ownerUid: "emp1_uid",
+        fullName: "Tigist Abebe",
+        relationship: "Spouse",
+        gender: "Female",
+        dob: "1993-04-12",
+        medicalEligibility: true,
+        status: "Active",
+        createdDate: "2026-09-01 10:00:00",
+        updatedDate: "2026-09-01 10:00:00",
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(emp1Db, "medical_expenses", "MED_OWN_001"), {
+        id: "MED_OWN_001",
+        employeeId: "EMP001",
+        employeeEmail: "emp1@ethiopianre.com",
+        ownerUid: "emp1_uid",
+        employeeName: "Employee One",
+        beneficiaryType: "Employee",
+        beneficiaryName: "Employee One",
+        relationship: "Self",
+        medicalService: "Dental Consultation",
+        facilityName: "Nordic Medical Centre",
+        expenseDate: "2026-09-01",
+        invoiceNumber: "INV-2026-01",
+        amountETB: 1500,
+        status: "Pending",
+        recordedBy: "emp1@ethiopianre.com",
+        createdDate: "2026-09-01 10:00:00",
+        updatedDate: "2026-09-01 10:00:00",
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(emp1Db, "medical_expenses", "MED_OWN_001"), {
+        amountETB: 1650,
+        updatedDate: "2026-09-01 10:05:00",
+      })
+    );
 
     // 6. Employee EMP001 reading EMP002 records -> PERMISSION_DENIED
     await assertFails(getDoc(doc(emp1Db, "employees", "EMP002")));
@@ -283,9 +326,36 @@ async function runEmulatorTests() {
     await assertFails(getDoc(doc(emp1Db, "payslips", "PS002")));
     await assertFails(getDoc(doc(emp1Db, "salary_adjustments", "SALADJ_001"))); // Pending, not Approved
 
-    // 7. Employee EMP001 writing payroll/employees/attendance/medical/roles/announcements -> PERMISSION_DENIED
+    // 7. Employee EMP001 cross-employee medical writes, self-approval, deletion, payroll/employees -> PERMISSION_DENIED
     await assertFails(setDoc(doc(emp1Db, "payslips", "PS001"), { id: "PS001", employeeId: "EMP001", netSalary: 999999 }));
     await assertFails(setDoc(doc(emp1Db, "medical_expenses", "MED_FAKE"), { id: "MED_FAKE", employeeId: "EMP001", amountETB: 500 }));
+    await assertFails(
+      setDoc(doc(emp1Db, "medical_expenses", "MED_OTHER"), {
+        id: "MED_OTHER",
+        employeeId: "EMP002",
+        ownerUid: "emp1_uid",
+        employeeName: "Employee Two",
+        beneficiaryType: "Employee",
+        beneficiaryName: "Employee Two",
+        relationship: "Self",
+        medicalService: "Lab",
+        facilityName: "Clinic",
+        expenseDate: "2026-09-01",
+        invoiceNumber: "INV-99",
+        amountETB: 500,
+        status: "Pending",
+        recordedBy: "emp1@ethiopianre.com",
+        createdDate: "2026-09-01 10:00:00",
+        updatedDate: "2026-09-01 10:00:00",
+      })
+    );
+    await assertFails(
+      updateDoc(doc(emp1Db, "medical_expenses", "MED_OWN_001"), {
+        status: "Approved",
+        reviewedBy: "emp1@ethiopianre.com",
+      })
+    );
+    await assertFails(deleteDoc(doc(emp1Db, "medical_expenses", "MED_OWN_001")));
     await assertFails(setDoc(doc(emp1Db, "salary_adjustments", "SALADJ_FAKE"), baseSalaryAdjustment));
     await assertFails(updateDoc(doc(emp1Db, "employees", "EMP001"), { position: "CEO" }));
     await assertFails(setDoc(doc(emp1Db, "notifications", "ANN_FAKE"), { id: "ANN_FAKE", category: "announcement" }));

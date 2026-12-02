@@ -22,7 +22,7 @@ export interface EmployeeLinkResolution {
 }
 
 export const NO_MATCHING_EMPLOYEE_MSG =
-  "Your account is authenticated, but no matching employee record was found. Please contact HR to verify your registered email address.";
+  "Your account is not linked to an employee record. Please contact HR.";
 
 export function normalizeEmail(email?: string | null): string {
   return (email || "").trim().toLowerCase();

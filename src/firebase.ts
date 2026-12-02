@@ -182,19 +182,18 @@ export function getFirebaseErrorMessage(
         return `Permission denied by Firestore Security Rules on your verified Administrator session. Ensure the latest firestore.rules are deployed to project ${FIREBASE_PROJECT_ID} and your user profile is linked (Code: permission-denied).`;
       }
       if (userRole === "Auditor") {
-        return "Read-only Auditor access: you do not have permission to create, modify, or delete records.";
+        return "Read-only Auditor access: you do not have permission to perform this action.";
       }
       if (userRole === "Employee") {
-        return "Access restricted: you can only view and manage your own linked employee records and approved self-service actions.";
+        return "You do not have permission to perform this action.";
       }
-      return `Missing permission: your role (${userRole || "current account"}) is not authorized for this record or action. Verify role permissions with your Administrator.`;
+      return "You do not have permission to perform this action.";
     }
     case "unauthenticated":
       return "Your session has expired or is unauthenticated. Please sign in again.";
     case "unavailable":
-      return "Cloud database is temporarily unreachable or offline. Check your internet connection and retry.";
     case "deadline-exceeded":
-      return "The request timed out before the server responded. Please check your connection and try again.";
+      return "Unable to synchronize your records. Please retry or contact the system administrator.";
     case "already-exists":
       return "This record already exists. Duplicate entries are not allowed.";
     case "not-found":

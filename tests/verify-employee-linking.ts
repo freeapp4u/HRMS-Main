@@ -181,7 +181,7 @@ function run() {
     assert.equal(resMissing.status, "unlinked_missing");
     assert.equal(
       resMissing.errorMessage,
-      "Your account is authenticated, but no matching employee record was found. Please contact HR to verify your registered email address."
+      "Your account is not linked to an employee record. Please contact HR."
     );
     assert.equal(resMissing.errorMessage, NO_MATCHING_EMPLOYEE_MSG);
   }

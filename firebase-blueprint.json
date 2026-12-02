@@ -84,7 +84,7 @@
       "description": "An employee record of Ethiopian Reinsurance.",
       "type": "object",
       "properties": {
-        "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$", "description": "Official HR-entered permanent Employee ID (e.g., ER/0029, 0041, EMP001)." },
         "firstName": { "type": "string", "maxLength": 128 },
         "middleName": { "type": "string", "maxLength": 128 },
         "lastName": { "type": "string", "maxLength": 128 },
@@ -411,6 +411,8 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "employeeId": { "type": "string", "maxLength": 128 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
         "fullName": { "type": "string", "maxLength": 256 },
         "relationship": { "type": "string", "maxLength": 64 },
         "gender": { "type": "string", "enum": ["Male", "Female"] },
@@ -418,7 +420,8 @@
         "phoneNumber": { "type": "string", "maxLength": 32 },
         "medicalEligibility": { "type": "boolean" },
         "status": { "type": "string", "enum": ["Active", "Inactive"] },
-        "createdDate": { "type": "string", "maxLength": 64 }
+        "createdDate": { "type": "string", "maxLength": 64 },
+        "updatedDate": { "type": ["string", "null"], "maxLength": 64 }
       },
       "required": ["id", "employeeId", "fullName", "relationship", "gender", "dob", "medicalEligibility", "status", "createdDate"]
     },
@@ -429,7 +432,8 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "employeeId": { "type": "string", "maxLength": 128 },
-        "employeeEmail": { "type": "string", "maxLength": 256 },
+        "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
+        "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
         "employeeName": { "type": "string", "maxLength": 256 },
         "beneficiaryType": { "type": "string", "enum": ["Employee", "Family Member"] },
         "familyMemberId": { "type": "string", "maxLength": 128 },
@@ -652,7 +656,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
         "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
         "departmentId": { "type": ["string", "null"], "maxLength": 128 },
@@ -723,7 +727,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "requestRefNo": { "type": "string", "maxLength": 64 },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
         "departmentId": { "type": "string", "maxLength": 128 },
         "departmentName": { "type": "string", "maxLength": 256 },
@@ -756,7 +760,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "userId": { "type": "string", "maxLength": 128 },
         "userEmail": { "type": "string", "maxLength": 256 },
         "action": { "type": "string", "enum": ["View Payslip", "Download Payslip", "Print Payslip", "View Approved Salary Record"] },
@@ -772,7 +776,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
         "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
         "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
@@ -799,7 +803,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
         "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
         "ownerUid": { "type": ["string", "null"], "maxLength": 128 },
@@ -823,7 +827,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "employeeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9/_\\.\\-]+$" },
         "employeeName": { "type": "string", "maxLength": 256 },
         "employeeEmail": { "type": ["string", "null"], "maxLength": 256 },
         "ownerUid": { "type": ["string", "null"], "maxLength": 128 },

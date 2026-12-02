@@ -33,6 +33,7 @@ import {
   validateDocumentUpload,
   validateSalaryAdjustmentForm,
   focusFirstInvalidField,
+  sanitizeEmployeeDocId,
 } from "../../utils/validation";
 import {
   canUserApproveSalaryAdjustment,
@@ -232,7 +233,7 @@ export default function SalaryAdjustmentPanel({
     }
     setUploadingDoc(true);
     try {
-      const uploaded = await uploadFileToStorage(`salary_adjustments/${selectedEmpId}`, file);
+      const uploaded = await uploadFileToStorage(`salary_adjustments/${sanitizeEmployeeDocId(selectedEmpId)}`, file);
       const docMeta: SalaryAdjustmentDocument = {
         id: `SADOC_${Date.now()}`,
         fileName: uploaded.name,

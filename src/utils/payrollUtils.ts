@@ -2,6 +2,7 @@ import {
   Employee, EmployeeSalaryStructure, TaxConfiguration, SalaryComponent, 
   PayrollRecord, TaxBracket, PayrollImportError, PayrollPeriod 
 } from "../types";
+import { sanitizeEmployeeDocId } from "./validation";
 
 // ==========================================
 // DEFAULT ETHIOPIAN TAX & STATUTORY RATES
@@ -142,7 +143,7 @@ export function calculateEmployeePayrollRecord(
   const netSalary = Math.max(0, Math.round((grossSalary - totalDeductions) * 100) / 100);
 
   return {
-    id: `PR_${period.id}_${employee.employeeId}`,
+    id: `PR_${period.id}_${sanitizeEmployeeDocId(employee.employeeId)}`,
     payrollPeriodId: period.id,
     payrollPeriodName: period.periodName,
     employeeId: employee.employeeId,
@@ -319,8 +320,8 @@ export function validatePayrollImportRows(
       return;
     }
 
-    // Check duplicate inside same CSV file
-    if (seenEmpIdsInFile.has(empId)) {
+    // Check duplicate inside same CSV file (case-insensitive)
+    if (seenEmpIdsInFile.has(empId.toLowerCase())) {
       invalidErrors.push({
         rowNumber: rowNum,
         employeeId: empId,
@@ -328,7 +329,7 @@ export function validatePayrollImportRows(
       });
       return;
     }
-    seenEmpIdsInFile.add(empId);
+    seenEmpIdsInFile.add(empId.toLowerCase());
 
     // Validate employee against Employee Master
     const emp = existingEmployees.find(e => e.employeeId.toUpperCase() === empId.toUpperCase());
@@ -393,7 +394,7 @@ export function validatePayrollImportRows(
 
     // Form mock structure
     const tempStructure: EmployeeSalaryStructure = {
-      id: `S_${emp.employeeId}`,
+      id: `S_${sanitizeEmployeeDocId(emp.employeeId)}`,
       employeeId: emp.employeeId,
       basicSalary,
       positionAllowance,

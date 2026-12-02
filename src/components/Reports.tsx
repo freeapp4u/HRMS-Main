@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { ActionPermissions, Employee, Department, LeaveRecord, AttendanceRecord, ActivityLog, CompanyConfig, User, ModulePermission, RolePermissions } from "../types";
-import { getDepartmentHeadManagedDeptIds, getSubmenuActionPermission, isAccountantLimitedEmployeeView } from "../utils/rbacUtils";
+import { getDepartmentHeadManagedDeptIds, getSubmenuActionPermission, isAccountantLimitedEmployeeView, resolveOwnEmployeeRecord } from "../utils/rbacUtils";
 import { formatReportDateTime, ReportExportPayload } from "../utils/reportBranding";
 import CompanyReportHeader from "./reports/CompanyReportHeader";
 import ReportPrintButton from "./reports/ReportPrintButton";
@@ -80,10 +80,11 @@ export default function Reports({
   const isEmployee = currentUser?.role === "Employee" || permissions?.dataScope === "own";
   const isDeptHead = currentUser?.role === "Department Head" || permissions?.dataScope === "team";
   const managedDeptIds = isDeptHead ? getDepartmentHeadManagedDeptIds(currentUser, departments, employees) : [];
-  const myEmpId = currentUser?.employeeId;
+  const ownEmp = resolveOwnEmployeeRecord(currentUser, employees);
+  const myEmpId = ownEmp?.employeeId || currentUser?.employeeId;
 
   const scopedEmployees = employees.filter(emp => {
-    if (isEmployee) return (myEmpId && emp.employeeId === myEmpId) || emp.email.toLowerCase() === currentUser?.email.toLowerCase();
+    if (isEmployee) return Boolean(myEmpId && emp.employeeId === myEmpId);
     if (isDeptHead && managedDeptIds.length > 0) return managedDeptIds.includes(emp.departmentId);
     return true;
   });

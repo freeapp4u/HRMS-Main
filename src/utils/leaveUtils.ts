@@ -10,6 +10,7 @@ import type {
   LeaveTypeConfig,
   YearEndProcessingRecord,
 } from "../types";
+import { sanitizeEmployeeDocId } from "./validation";
 
 const DAY_MAP: { [key: number]: string } = {
   0: "Sun",
@@ -344,7 +345,7 @@ export function calculateEmployeeLeaveBalance(
   );
 
   return {
-    id: `BAL_${employeeId}_${leaveTypeConfig.id}_${leaveYear}`,
+    id: `BAL_${sanitizeEmployeeDocId(employeeId)}_${leaveTypeConfig.id}_${leaveYear}`,
     employeeId,
     employeeName: options?.employee?.fullName,
     employeeEmail: options?.employee?.email,
@@ -553,7 +554,7 @@ export function reconcileEmployeeLeaveBalances(params: {
 
     if (bal.remainingBalance < 0) {
       issues.push({
-        id: `REC_NEG_${bal.employeeId}_${bal.leaveTypeId}_${bal.leaveYear}`,
+        id: `REC_NEG_${sanitizeEmployeeDocId(bal.employeeId)}_${bal.leaveTypeId}_${bal.leaveYear}`,
         severity: "High",
         issueType: "NEGATIVE_BALANCE",
         employeeId: bal.employeeId,
@@ -570,7 +571,7 @@ export function reconcileEmployeeLeaveBalances(params: {
     const totalAvail = bal.totalAvailableLeave ?? (bal.openingBalance + bal.annualEntitlement + bal.carriedForwardBalance + (bal.additionalCredits || 0));
     if (bal.leaveUtilized > totalAvail) {
       issues.push({
-        id: `REC_OVER_${bal.employeeId}_${bal.leaveTypeId}_${bal.leaveYear}`,
+        id: `REC_OVER_${sanitizeEmployeeDocId(bal.employeeId)}_${bal.leaveTypeId}_${bal.leaveYear}`,
         severity: "High",
         issueType: "EXCEEDS_AVAILABLE_BALANCE",
         employeeId: bal.employeeId,
@@ -594,7 +595,7 @@ export function reconcileEmployeeLeaveBalances(params: {
       );
       if (!hasEnt) {
         issues.push({
-          id: `REC_ENT_${bal.employeeId}_${bal.leaveTypeId}_${bal.leaveYear}`,
+          id: `REC_ENT_${sanitizeEmployeeDocId(bal.employeeId)}_${bal.leaveTypeId}_${bal.leaveYear}`,
           severity: "Low",
           issueType: "MISSING_ENTITLEMENT",
           employeeId: bal.employeeId,
@@ -618,7 +619,7 @@ export function reconcileEmployeeLeaveBalances(params: {
     );
     if (stored && Math.abs((stored.remainingBalance ?? 0) - bal.remainingBalance) > 0.01) {
       issues.push({
-        id: `REC_SNAP_${bal.employeeId}_${bal.leaveTypeId}_${bal.leaveYear}`,
+        id: `REC_SNAP_${sanitizeEmployeeDocId(bal.employeeId)}_${bal.leaveTypeId}_${bal.leaveYear}`,
         severity: "Medium",
         issueType: "SNAPSHOT_MISMATCH",
         employeeId: bal.employeeId,

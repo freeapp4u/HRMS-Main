@@ -16,6 +16,7 @@ import {
   XCircle,
   Lock,
   Send,
+  AlertCircle,
 } from "lucide-react";
 import { resolveOwnEmployeeRecord, UNAUTHORIZED_EMPLOYEE_RECORD_MSG } from "../../utils/rbacUtils";
 import { validateHRRequestForm, focusFirstInvalidField } from "../../utils/validation";
@@ -29,6 +30,7 @@ interface HRRequestsModuleProps {
   permissions?: ModulePermission;
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
+  syncError?: string | null;
   onSubmitHRRequest: (req: HRRequest) => Promise<boolean> | boolean;
   onCancelHRRequest: (req: HRRequest) => Promise<boolean> | boolean;
   onReviewHRRequest?: (
@@ -46,6 +48,7 @@ export default function HRRequestsModule({
   permissions,
   initialSubTab,
   requestedEmployeeId,
+  syncError = null,
   onSubmitHRRequest,
   onCancelHRRequest,
   onReviewHRRequest,
@@ -234,6 +237,12 @@ export default function HRRequestsModule({
 
   return (
     <div className="space-y-6">
+      {syncError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
         <div>
           <h1 className="text-lg font-extrabold text-slate-800">{isEmployee ? "My Requests" : "HR Requests & Workflows"}</h1>

@@ -11,7 +11,7 @@ import {
   query,
   where,
 } from "firebase/firestore";
-import { db, auth, handleFirestoreError, OperationType } from "./firebase";
+import { db, auth, handleFirestoreError, getFirebaseErrorMessage, OperationType } from "./firebase";
 import { fetchCandidateEmployeesFromFirestore, normalizeEmail } from "./utils/employeeLinkingService";
 import type {
   User,
@@ -59,6 +59,7 @@ import {
   enforceAdminSafeguard,
   resolveUserPermissions,
   hasPermission,
+  FIRESTORE_SYNC_ERROR_MSG,
 } from "./utils/rbacUtils";
 
 export interface FirestoreSyncResult {
@@ -77,13 +78,18 @@ export interface UserInviteRecord {
   updatedDate?: string;
 }
 
+export interface WorkspaceHydrationResult {
+  hydrated: Partial<AppState>;
+  syncErrors: Record<string, string>;
+}
+
 function sanitizePayloadForFirestore(collectionName: string, data: any, currentUid?: string) {
   const sanitizedData = JSON.parse(JSON.stringify(data, (_, v) => (v === undefined ? null : v)));
   if (collectionName === "users" && sanitizedData && typeof sanitizedData === "object") {
     sanitizedData.password = "";
-  }
-  if (currentUid && sanitizedData && sanitizedData.ownerUid === undefined) {
-    sanitizedData.ownerUid = currentUid;
+    if (currentUid && (sanitizedData.ownerUid === undefined || sanitizedData.ownerUid === null)) {
+      sanitizedData.ownerUid = currentUid;
+    }
   }
   return sanitizedData;
 }
@@ -538,7 +544,8 @@ async function fetchCollectionSafe<T>(
   collectionName: string,
   filterField?: string,
   filterValue?: string,
-  userRole?: string
+  userRole?: string,
+  syncErrors?: Record<string, string>
 ): Promise<T[] | null> {
   try {
     const colRef = collection(db, collectionName);
@@ -547,10 +554,19 @@ async function fetchCollectionSafe<T>(
         ? query(colRef, where(filterField, "==", filterValue))
         : colRef;
     const snap = await getDocs(q);
+    if (syncErrors && collectionName in syncErrors) {
+      delete syncErrors[collectionName];
+    }
     if (snap.empty) return [];
     return snap.docs.map((d) => d.data() as T);
-  } catch (err) {
+  } catch (err: any) {
     handleFirestoreError(err, OperationType.LIST, collectionName, userRole);
+    if (syncErrors) {
+      syncErrors[collectionName] =
+        err?.code === "permission-denied"
+          ? getFirebaseErrorMessage(err, FIRESTORE_SYNC_ERROR_MSG, userRole)
+          : FIRESTORE_SYNC_ERROR_MSG;
+    }
     return null;
   }
 }
@@ -561,7 +577,10 @@ async function fetchEmployeeScopedRecords<T extends { id?: string }>(
   normalizedEmail: string,
   userRole: string,
   emailFieldCandidates: string[] = ["employeeEmail"],
-  nestedSubcollectionName?: string
+  nestedSubcollectionName?: string,
+  allowEmailFallback: boolean = true,
+  syncErrors?: Record<string, string>,
+  ownerUid?: string
 ): Promise<T[]> {
   const byId = new Map<string, T>();
   const addItems = (items: T[] | null) => {
@@ -573,16 +592,39 @@ async function fetchEmployeeScopedRecords<T extends { id?: string }>(
   };
 
   // Primary query: employeeId == scopedEmpId
-  const primary = await fetchCollectionSafe<T>(collectionName, "employeeId", employeeId, userRole);
+  const primary = await fetchCollectionSafe<T>(
+    collectionName,
+    "employeeId",
+    employeeId,
+    userRole,
+    syncErrors
+  );
   addItems(primary);
+  let recoveredViaFallback = primary !== null;
 
-  // Secondary email-based fallback queries for legacy records without employeeId or keyed by email
-  if (normalizedEmail) {
+  // Secondary UID-scoped fallback query when ownerUid is stored on records
+  if (ownerUid) {
+    try {
+      const uidSnap = await getDocs(
+        query(collection(db, collectionName), where("ownerUid", "==", ownerUid))
+      );
+      recoveredViaFallback = true;
+      if (!uidSnap.empty) {
+        addItems(uidSnap.docs.map((d) => d.data() as T));
+      }
+    } catch {
+      // Optional ownerUid query fallback; primary query governs sync state
+    }
+  }
+
+  // Secondary email-based fallback queries ONLY for collections whose security rules permit owner email matching
+  if (allowEmailFallback && normalizedEmail && emailFieldCandidates.length > 0) {
     for (const fieldName of emailFieldCandidates) {
       try {
         const snap = await getDocs(
           query(collection(db, collectionName), where(fieldName, "==", normalizedEmail))
         );
+        recoveredViaFallback = true;
         if (!snap.empty) {
           addItems(snap.docs.map((d) => d.data() as T));
         }
@@ -597,6 +639,7 @@ async function fetchEmployeeScopedRecords<T extends { id?: string }>(
     try {
       const cleanEmpId = employeeId.replace(/[^a-zA-Z0-9_\-]/g, "_");
       const nestedSnap = await getDocs(collection(db, "employees", cleanEmpId, nestedSubcollectionName));
+      recoveredViaFallback = true;
       if (!nestedSnap.empty) {
         addItems(nestedSnap.docs.map((d) => d.data() as T));
       }
@@ -605,21 +648,24 @@ async function fetchEmployeeScopedRecords<T extends { id?: string }>(
     }
   }
 
+  if (recoveredViaFallback && syncErrors && collectionName in syncErrors) {
+    delete syncErrors[collectionName];
+  }
+
   return Array.from(byId.values());
 }
 
 /**
- * Hydrates authorized workspace collections from Cloud Firestore on login/session restore.
- * Respects dynamic role-based permissions and Firestore Security Rules so Employee accounts
- * strictly query only their own permitted records and non-Employee roles (including Accountant) only
- * fetch collections authorized by their active role/user permission matrix.
+ * Hydrates authorized workspace collections from Cloud Firestore on login/session restore
+ * and returns per-collection sync error diagnostics instead of silently swallowing failures.
  */
-export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial<AppState>> {
+export async function hydrateWorkspaceWithDiagnostics(user: User): Promise<WorkspaceHydrationResult> {
   if (!auth.currentUser || !auth.currentUser.emailVerified) {
-    return {};
+    return { hydrated: {}, syncErrors: {} };
   }
 
   const hydrated: Partial<AppState> = {};
+  const syncErrors: Record<string, string> = {};
 
   // Shared configuration & RBAC metadata readable by verified signed-in users
   const [
@@ -741,47 +787,48 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
         canEmpProfile
           ? getDoc(doc(db, "employees", cleanScopedId)).catch((err) => {
               handleFirestoreError(err, OperationType.GET, `employees/${cleanScopedId}`, user.role);
+              syncErrors.employees = getFirebaseErrorMessage(err, "Unable to read your linked Employee Master record.", user.role);
               return null;
             })
           : Promise.resolve(null),
         canEmpAttendance
-          ? fetchEmployeeScopedRecords<AttendanceRecord>("attendance", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "attendance")
+          ? fetchEmployeeScopedRecords<AttendanceRecord>("attendance", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "attendance", true, syncErrors)
           : Promise.resolve([]),
         canEmpLeaves
-          ? fetchEmployeeScopedRecords<LeaveRecord>("leaves", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "leaves")
+          ? fetchEmployeeScopedRecords<LeaveRecord>("leaves", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "leaves", true, syncErrors)
           : Promise.resolve([]),
         canEmpLeaves
-          ? fetchEmployeeScopedRecords<LeaveEntitlement>("leave_entitlements", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<LeaveEntitlement>("leave_entitlements", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], undefined, true, syncErrors)
           : Promise.resolve([]),
         canEmpLeaves
-          ? fetchEmployeeScopedRecords<EmployeeLeaveBalance>("leave_balances", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<EmployeeLeaveBalance>("leave_balances", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], undefined, true, syncErrors)
           : Promise.resolve([]),
         canEmpLeaves
-          ? fetchEmployeeScopedRecords<LeaveCarryOverRecord>("leave_carry_overs", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<LeaveCarryOverRecord>("leave_carry_overs", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], undefined, true, syncErrors)
           : Promise.resolve([]),
         canEmpLeaves
-          ? fetchEmployeeScopedRecords<LeaveBalanceAdjustment>("leave_adjustments", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<LeaveBalanceAdjustment>("leave_adjustments", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], undefined, true, syncErrors)
           : Promise.resolve([]),
         canEmpMedical
-          ? fetchEmployeeScopedRecords<FamilyMember>("family_members", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "family_members")
+          ? fetchEmployeeScopedRecords<FamilyMember>("family_members", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "family_members", true, syncErrors, user.id)
           : Promise.resolve([]),
         canEmpMedical
-          ? fetchEmployeeScopedRecords<MedicalExpense>("medical_expenses", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "medical_expenses")
+          ? fetchEmployeeScopedRecords<MedicalExpense>("medical_expenses", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "medical_expenses", true, syncErrors, user.id)
           : Promise.resolve([]),
         canEmpPayroll
-          ? fetchEmployeeScopedRecords<EmployeeSalaryStructure>("employee_salary_structures", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<EmployeeSalaryStructure>("employee_salary_structures", scopedEmpId, normUserEmail, user.role, [], undefined, false, syncErrors)
           : Promise.resolve([]),
         canEmpPayroll
-          ? fetchEmployeeScopedRecords<PayrollRecord>("payroll_records", scopedEmpId, normUserEmail, user.role, ["employeeEmail"])
+          ? fetchEmployeeScopedRecords<PayrollRecord>("payroll_records", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], undefined, true, syncErrors)
           : Promise.resolve([]),
         canEmpPayroll
-          ? fetchEmployeeScopedRecords<Payslip>("payslips", scopedEmpId, normUserEmail, user.role, ["recipientEmail", "employeeEmail"], "payslips")
+          ? fetchEmployeeScopedRecords<Payslip>("payslips", scopedEmpId, normUserEmail, user.role, ["recipientEmail", "employeeEmail"], "payslips", true, syncErrors)
           : Promise.resolve([]),
         canEmpRequests
-          ? fetchEmployeeScopedRecords<HRRequest>("hr_requests", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "hr_requests")
+          ? fetchEmployeeScopedRecords<HRRequest>("hr_requests", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "hr_requests", true, syncErrors)
           : Promise.resolve([]),
         canEmpNotifications
-          ? fetchCollectionSafe<EmployeeNotification>("notifications", "recipientEmployeeId", scopedEmpId, user.role)
+          ? fetchCollectionSafe<EmployeeNotification>("notifications", "recipientEmployeeId", scopedEmpId, user.role, syncErrors)
           : Promise.resolve([]),
         canEmpDocuments
           ? getDocs(
@@ -794,6 +841,7 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
               .then((snap) => (snap.empty ? [] : snap.docs.map((d) => d.data() as DriveAssociation)))
               .catch((err) => {
                 handleFirestoreError(err, OperationType.LIST, "drive_associations", user.role);
+                syncErrors.drive_associations = getFirebaseErrorMessage(err, "Unable to load your personal HR documents.", user.role);
                 return null;
               })
           : Promise.resolve([]),
@@ -808,17 +856,18 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
               .then((snap) => (snap.empty ? [] : snap.docs.map((d) => d.data() as SalaryAdjustmentRequest)))
               .catch((err) => {
                 handleFirestoreError(err, OperationType.LIST, "salary_adjustments", user.role);
+                syncErrors.salary_adjustments = getFirebaseErrorMessage(err, "Unable to load your approved salary revisions.", user.role);
                 return null;
               })
           : Promise.resolve([]),
         canEmpTraining
-          ? fetchEmployeeScopedRecords<TrainingRecord>("training_records", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "training_records")
+          ? fetchEmployeeScopedRecords<TrainingRecord>("training_records", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "training_records", true, syncErrors)
           : Promise.resolve([]),
         canEmpTraining
-          ? fetchEmployeeScopedRecords<PerformanceEvaluation>("performance_evaluations", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "performance_evaluations")
+          ? fetchEmployeeScopedRecords<PerformanceEvaluation>("performance_evaluations", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "performance_evaluations", true, syncErrors)
           : Promise.resolve([]),
         canEmpMedical
-          ? fetchEmployeeScopedRecords<EmployeeBenefit>("employee_benefits", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "employee_benefits")
+          ? fetchEmployeeScopedRecords<EmployeeBenefit>("employee_benefits", scopedEmpId, normUserEmail, user.role, ["employeeEmail"], "employee_benefits", true, syncErrors, user.id)
           : Promise.resolve([]),
       ]);
 
@@ -826,6 +875,7 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
       if (canEmpProfile) {
         if (remoteOwnEmpSnap && remoteOwnEmpSnap.exists() && !(remoteOwnEmpSnap.data() as any).isDeleted) {
           ownEmployees = [remoteOwnEmpSnap.data() as Employee];
+          delete syncErrors.employees;
         } else {
           const { candidates } = await fetchCandidateEmployeesFromFirestore(
             user.id,
@@ -834,6 +884,7 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
           );
           if (candidates.length > 0) {
             ownEmployees = [candidates[0]];
+            delete syncErrors.employees;
           }
         }
       }
@@ -990,41 +1041,43 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
       remotePerformanceEvaluations,
       remoteEmployeeBenefits,
     ] = await Promise.all([
-      canEmployees ? fetchCollectionSafe<Employee>("employees") : Promise.resolve(null),
-      canAttendance ? fetchCollectionSafe<AttendanceRecord>("attendance") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<LeaveRecord>("leaves") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<LeaveEntitlement>("leave_entitlements") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<EmployeeLeaveBalance>("leave_balances") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<LeaveCarryOverRecord>("leave_carry_overs") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<LeaveBalanceAdjustment>("leave_adjustments") : Promise.resolve(null),
-      canLeaves ? fetchCollectionSafe<ActivityLog>("leave_audit_logs") : Promise.resolve(null),
-      canLeaveImportLogs ? fetchCollectionSafe<LeaveImportLog>("leave_import_logs") : Promise.resolve(null),
-      canMedical ? fetchCollectionSafe<FamilyMember>("family_members") : Promise.resolve(null),
-      canMedical ? fetchCollectionSafe<MedicalExpense>("medical_expenses") : Promise.resolve(null),
-      canRequests ? fetchCollectionSafe<HRRequest>("hr_requests") : Promise.resolve(null),
+      canEmployees ? fetchCollectionSafe<Employee>("employees", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canAttendance ? fetchCollectionSafe<AttendanceRecord>("attendance", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<LeaveRecord>("leaves", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<LeaveEntitlement>("leave_entitlements", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<EmployeeLeaveBalance>("leave_balances", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<LeaveCarryOverRecord>("leave_carry_overs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<LeaveBalanceAdjustment>("leave_adjustments", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaves ? fetchCollectionSafe<ActivityLog>("leave_audit_logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canLeaveImportLogs ? fetchCollectionSafe<LeaveImportLog>("leave_import_logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canMedical ? fetchCollectionSafe<FamilyMember>("family_members", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canMedical ? fetchCollectionSafe<MedicalExpense>("medical_expenses", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canRequests ? fetchCollectionSafe<HRRequest>("hr_requests", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
       canAllNotifs
-        ? fetchCollectionSafe<EmployeeNotification>("notifications")
+        ? fetchCollectionSafe<EmployeeNotification>("notifications", undefined, undefined, user.role, syncErrors)
         : canOwnNotifs
           ? fetchCollectionSafe<EmployeeNotification>(
               "notifications",
               "recipientEmployeeId",
-              user.employeeId || "__NONE__"
+              user.employeeId || "__NONE__",
+              user.role,
+              syncErrors
             )
           : Promise.resolve(null),
-      canDocuments ? fetchCollectionSafe<DriveAssociation>("drive_associations") : Promise.resolve(null),
-      canUsers ? fetchCollectionSafe<User>("users") : Promise.resolve(null),
-      canAuditLogs ? fetchCollectionSafe<ActivityLog>("logs") : Promise.resolve(null),
-      canEmailLogs ? fetchCollectionSafe<EmailActivityLog>("email_logs") : Promise.resolve(null),
-      canPayrollAny ? fetchCollectionSafe<EmployeeSalaryStructure>("employee_salary_structures") : Promise.resolve(null),
-      canPayrollAny ? fetchCollectionSafe<PayrollRecord>("payroll_records") : Promise.resolve(null),
-      canPayrollAny ? fetchCollectionSafe<Payslip>("payslips") : Promise.resolve(null),
-      canPayrollDistLogs ? fetchCollectionSafe<PayslipDistributionLog>("payslip_distribution_logs") : Promise.resolve(null),
-      canPayrollApprovals ? fetchCollectionSafe<PayrollApproval>("payroll_approvals") : Promise.resolve(null),
-      canPayrollImportLogs ? fetchCollectionSafe<PayrollImportLog>("payroll_import_logs") : Promise.resolve(null),
-      canSalaryAdjustments ? fetchCollectionSafe<SalaryAdjustmentRequest>("salary_adjustments") : Promise.resolve(null),
-      canTraining ? fetchCollectionSafe<TrainingRecord>("training_records") : Promise.resolve(null),
-      canTraining ? fetchCollectionSafe<PerformanceEvaluation>("performance_evaluations") : Promise.resolve(null),
-      canMedical ? fetchCollectionSafe<EmployeeBenefit>("employee_benefits") : Promise.resolve(null),
+      canDocuments ? fetchCollectionSafe<DriveAssociation>("drive_associations", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canUsers ? fetchCollectionSafe<User>("users", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canAuditLogs ? fetchCollectionSafe<ActivityLog>("logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canEmailLogs ? fetchCollectionSafe<EmailActivityLog>("email_logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollAny ? fetchCollectionSafe<EmployeeSalaryStructure>("employee_salary_structures", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollAny ? fetchCollectionSafe<PayrollRecord>("payroll_records", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollAny ? fetchCollectionSafe<Payslip>("payslips", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollDistLogs ? fetchCollectionSafe<PayslipDistributionLog>("payslip_distribution_logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollApprovals ? fetchCollectionSafe<PayrollApproval>("payroll_approvals", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canPayrollImportLogs ? fetchCollectionSafe<PayrollImportLog>("payroll_import_logs", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canSalaryAdjustments ? fetchCollectionSafe<SalaryAdjustmentRequest>("salary_adjustments", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canTraining ? fetchCollectionSafe<TrainingRecord>("training_records", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canTraining ? fetchCollectionSafe<PerformanceEvaluation>("performance_evaluations", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
+      canMedical ? fetchCollectionSafe<EmployeeBenefit>("employee_benefits", undefined, undefined, user.role, syncErrors) : Promise.resolve(null),
     ]);
 
     if (canEmployees) {
@@ -1159,6 +1212,44 @@ export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial
     (b.createdDate || "").localeCompare(a.createdDate || "")
   );
 
+  return { hydrated, syncErrors };
+}
+
+export async function hydrateWorkspaceFromFirestore(user: User): Promise<Partial<AppState>> {
+  const { hydrated } = await hydrateWorkspaceWithDiagnostics(user);
   return hydrated;
+}
+
+export async function retryMedicalSyncCollections(user: User): Promise<{
+  familyMembers: FamilyMember[] | null;
+  medicalExpenses: MedicalExpense[] | null;
+  employeeBenefits: EmployeeBenefit[] | null;
+  syncErrors: Record<string, string>;
+}> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) {
+    return { familyMembers: null, medicalExpenses: null, employeeBenefits: null, syncErrors: {} };
+  }
+  const syncErrors: Record<string, string> = {};
+  const isEmployee = user.role === "Employee";
+  const normEmail = normalizeEmail(user.email || "");
+
+  if (isEmployee) {
+    if (!user.employeeId) {
+      return { familyMembers: [], medicalExpenses: [], employeeBenefits: [], syncErrors: {} };
+    }
+    const [familyMembers, medicalExpenses, employeeBenefits] = await Promise.all([
+      fetchEmployeeScopedRecords<FamilyMember>("family_members", user.employeeId, normEmail, user.role, ["employeeEmail"], "family_members", true, syncErrors, user.id),
+      fetchEmployeeScopedRecords<MedicalExpense>("medical_expenses", user.employeeId, normEmail, user.role, ["employeeEmail"], "medical_expenses", true, syncErrors, user.id),
+      fetchEmployeeScopedRecords<EmployeeBenefit>("employee_benefits", user.employeeId, normEmail, user.role, ["employeeEmail"], "employee_benefits", true, syncErrors, user.id),
+    ]);
+    return { familyMembers, medicalExpenses, employeeBenefits, syncErrors };
+  }
+
+  const [familyMembers, medicalExpenses, employeeBenefits] = await Promise.all([
+    fetchCollectionSafe<FamilyMember>("family_members", undefined, undefined, user.role, syncErrors),
+    fetchCollectionSafe<MedicalExpense>("medical_expenses", undefined, undefined, user.role, syncErrors),
+    fetchCollectionSafe<EmployeeBenefit>("employee_benefits", undefined, undefined, user.role, syncErrors),
+  ]);
+  return { familyMembers, medicalExpenses, employeeBenefits, syncErrors };
 }
 

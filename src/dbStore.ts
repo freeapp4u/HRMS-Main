@@ -326,12 +326,15 @@ export function scopeAppStateForEmployee(
   const empId = employeeId || user?.employeeId;
   const uid = user?.id;
   const normEmail = (user?.email || "").trim().toLowerCase();
-  const isOwnEmp = (id?: string, email?: string, empUid?: string | null) =>
-    Boolean(
+  const isOwnEmp = (id?: string, email?: string, empUid?: string | null) => {
+    if (empId) {
+      return id === empId && (!empUid || !uid || empUid === uid);
+    }
+    return Boolean(
       (uid && empUid && empUid === uid) ||
-        (empId && id === empId) ||
-        (normEmail && email && email.trim().toLowerCase() === normEmail)
+      (normEmail && email && email.trim().toLowerCase() === normEmail)
     );
+  };
 
   return {
     ...state,
@@ -362,26 +365,22 @@ export function scopeAppStateForEmployee(
     notifications: (state.notifications || []).filter(
       (n) =>
         n.category === "announcement" ||
-        (empId && n.recipientEmployeeId === empId) ||
-        (normEmail && n.recipientEmail?.trim().toLowerCase() === normEmail)
+        (empId
+          ? n.recipientEmployeeId === empId ||
+            (!n.recipientEmployeeId && Boolean(normEmail && n.recipientEmail?.trim().toLowerCase() === normEmail))
+          : Boolean(normEmail && n.recipientEmail?.trim().toLowerCase() === normEmail))
     ),
     driveAssociations: empId
       ? (state.driveAssociations || []).filter((d) => d.targetType === "Employee" && d.targetId === empId)
       : [],
     trainingRecords: empId
-      ? (state.trainingRecords || []).filter(
-          (t) => t.employeeId === empId || (normEmail && t.employeeEmail?.trim().toLowerCase() === normEmail)
-        )
+      ? (state.trainingRecords || []).filter((t) => t.employeeId === empId)
       : [],
     performanceEvaluations: empId
-      ? (state.performanceEvaluations || []).filter(
-          (e) => e.employeeId === empId || (normEmail && e.employeeEmail?.trim().toLowerCase() === normEmail)
-        )
+      ? (state.performanceEvaluations || []).filter((e) => e.employeeId === empId)
       : [],
     employeeBenefits: empId
-      ? (state.employeeBenefits || []).filter(
-          (b) => b.employeeId === empId || (normEmail && b.employeeEmail?.trim().toLowerCase() === normEmail)
-        )
+      ? (state.employeeBenefits || []).filter((b) => b.employeeId === empId)
       : [],
   };
 }

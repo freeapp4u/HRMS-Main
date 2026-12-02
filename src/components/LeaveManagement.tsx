@@ -87,6 +87,7 @@ import {
   validateLeaveYearForm,
   validateDocumentUpload,
   focusFirstInvalidField,
+  sanitizeEmployeeDocId,
 } from "../utils/validation";
 import { FormFieldError, ValidationSummary, fieldInputClass } from "./ui/FormFeedback";
 import { useToast, ConfirmDialog } from "./ui/ToastProvider";
@@ -534,7 +535,7 @@ export default function LeaveManagement({
     }
     setDocUploading(true);
     try {
-      const targetEmp = empIdInput || currentUser?.employeeId || "general";
+      const targetEmp = sanitizeEmployeeDocId(empIdInput || currentUser?.employeeId || "general");
       const uploaded = await uploadFileToStorage(`leave_documents/${targetEmp}`, file);
       setDocUrl(uploaded.url);
       clearFieldError("supportingDocumentUrl");
@@ -1010,7 +1011,7 @@ export default function LeaveManagement({
     const empObj = employees.find((emp) => emp.employeeId === coCandidate.employeeId);
     const now = new Date().toISOString().replace("T", " ").substring(0, 19);
     const record: LeaveCarryOverRecord = {
-      id: `CO_${coCandidate.employeeId}_${coCandidate.leaveTypeId}_${coCandidate.sourceLeaveYear}_${coCandidate.destinationLeaveYear}`,
+      id: `CO_${sanitizeEmployeeDocId(coCandidate.employeeId)}_${coCandidate.leaveTypeId}_${coCandidate.sourceLeaveYear}_${coCandidate.destinationLeaveYear}`,
       employeeId: coCandidate.employeeId,
       employeeName: coCandidate.employeeName,
       employeeEmail: empObj?.email,
@@ -1077,7 +1078,7 @@ export default function LeaveManagement({
         const batch: LeaveCarryOverRecord[] = eligiblePending.map((c) => {
           const empObj = employees.find((emp) => emp.employeeId === c.employeeId);
           return {
-            id: `CO_${c.employeeId}_${c.leaveTypeId}_${c.sourceLeaveYear}_${c.destinationLeaveYear}`,
+            id: `CO_${sanitizeEmployeeDocId(c.employeeId)}_${c.leaveTypeId}_${c.sourceLeaveYear}_${c.destinationLeaveYear}`,
             employeeId: c.employeeId,
             employeeName: c.employeeName,
             employeeEmail: empObj?.email,

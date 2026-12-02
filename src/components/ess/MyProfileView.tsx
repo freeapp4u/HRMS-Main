@@ -39,6 +39,7 @@ interface MyProfileViewProps {
   initialSubTab?: string;
   requestedEmployeeId?: string | null;
   cloudHydrating?: boolean;
+  syncError?: string | null;
   onSubmitHRRequest: (req: HRRequest) => Promise<boolean> | boolean;
   onSaveSelfServiceContact?: (
     empId: string,
@@ -67,6 +68,7 @@ export default function MyProfileView({
   initialSubTab,
   requestedEmployeeId,
   cloudHydrating = false,
+  syncError = null,
   onSubmitHRRequest,
   onSaveSelfServiceContact,
   onNavigate,
@@ -155,12 +157,20 @@ export default function MyProfileView({
 
   if (!myEmployee) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
-        <AlertCircle className="h-8 w-8 text-amber-500 mx-auto" />
-        <h2 className="text-sm font-bold text-slate-800">Employee Profile Not Linked</h2>
-        <p className="text-xs text-slate-500 max-w-md mx-auto">
-          Your portal account ({currentUser?.email}) is not yet linked to an active Employee Master record. Please contact Human Resources or IT Support to complete your Employee ID association.
-        </p>
+      <div className="space-y-4">
+        {syncError && (
+          <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{syncError}</span>
+          </div>
+        )}
+        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+          <AlertCircle className="h-8 w-8 text-amber-500 mx-auto" />
+          <h2 className="text-sm font-bold text-slate-800">Employee Profile Not Linked</h2>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            Your portal account ({currentUser?.email}) is not yet linked to an active Employee Master record. Please contact Human Resources or IT Support to complete your Employee ID association.
+          </p>
+        </div>
       </div>
     );
   }
@@ -251,6 +261,12 @@ export default function MyProfileView({
 
   return (
     <div className="space-y-6">
+      {syncError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+          <span>{syncError}</span>
+        </div>
+      )}
       {cloudHydrating && (
         <div className="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl px-4 py-2 text-xs font-semibold">
           Refreshing employee profile from cloud...
